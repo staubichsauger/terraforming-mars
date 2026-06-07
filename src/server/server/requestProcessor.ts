@@ -5,6 +5,8 @@ import {Request} from '../Request';
 import {Response} from '../Response';
 import {SessionId} from '../auth/Session';
 import {GameLoader} from '../database/GameLoader';
+import {ApiBotActions} from '../routes/ApiBotActions';
+import {ApiBotPlayer} from '../routes/ApiBotPlayer';
 import {ApiCloneableGame} from '../routes/ApiCloneableGame';
 import {ApiCreateGame} from '../routes/ApiCreateGame';
 import {ApiGame} from '../routes/ApiGame';
@@ -74,6 +76,8 @@ const handlers: Map<string, IHandler> = new Map(
     [paths.API_GAMES, ApiGames.INSTANCE],
     [paths.API_IPS, ApiIPs.INSTANCE],
     [paths.API_METRICS, ApiMetrics.INSTANCE],
+    [paths.API_BOT_ACTIONS, ApiBotActions.INSTANCE],
+    [paths.API_BOT_PLAYER, ApiBotPlayer.INSTANCE],
     [paths.API_PLAYER, ApiPlayer.INSTANCE],
     [paths.API_STATS, ApiStats.INSTANCE],
     [paths.API_SPECTATOR, ApiSpectator.INSTANCE],

@@ -9,6 +9,8 @@ export const paths = {
   API_IPS: 'api/ips',
   API_METRICS: 'api/metrics',
   API_LOGOUT: 'api/logout',
+  API_BOT_ACTIONS: 'api/bot/actions',
+  API_BOT_PLAYER: 'api/bot/player',
   API_PLAYER: 'api/player',
   API_PROFILE: 'api/profile',
   API_SPECTATOR: 'api/spectator',
