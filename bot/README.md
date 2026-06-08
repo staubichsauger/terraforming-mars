@@ -21,10 +21,10 @@ go run . -strategy ai -model 'openai/gpt-5.4-mini' -structured-output auto -url 
 # Add a higher-priority personality/soul system prompt from a file:
 go run . -strategy ai -personality ./personalities/aggressive.md -url 'http://localhost:8080/player?id=PLAYER_ID'
 
-# Log prompt variables/raw responses, with request timeout/retries:
+# Log prompt variables/raw responses, compatible-model reasoning traces, and reasoning token usage:
 go run . -strategy ai -debug-ai -ai-timeout 30s -ai-retries 2 -url 'http://localhost:8080/player?id=PLAYER_ID'
 
-# Keep normal logs on the console, but write prompt variables/raw responses to a file:
+# Keep normal logs on the console, but write AI debug output to a file:
 go run . -strategy ai -debug-to-log ai-debug.log -url 'http://localhost:8080/player?id=PLAYER_ID'
 ```
 
@@ -45,6 +45,8 @@ AI context includes game stage, remaining terraforming steps, all public player 
 Card-picking prompts are handled directly from the `waitingFor` card list by index. The server does not expand top-level card selections or initial setup into cross-product action lists, which keeps large setup/research prompts bounded.
 
 `-reasoning-effort` passes OpenRouter's `reasoning.effort` option for models that support reasoning tokens. Valid values are `xhigh`, `high`, `medium`, `low`, `minimal`, and `none`. Leave it unset for the model/provider default.
+
+When `-debug-ai` or `-debug-to-log` is enabled, the bot also logs reasoning fields returned by compatible OpenRouter models (`reasoning`, `reasoning_content`, and `reasoning_details`) plus reported reasoning token usage. Models that do not return those fields simply have nothing extra to log.
 
 `-structured-output` controls OpenRouter JSON enforcement. The default `auto` starts with strict JSON schema and `provider.require_parameters`. Retries keep the same structured-output mode; if a lower mode has previously succeeded, future prompts start from that mode. Use `strict`, `relaxed`, `json`, or `off` to force a single mode.
 

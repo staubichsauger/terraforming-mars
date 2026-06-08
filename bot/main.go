@@ -387,7 +387,7 @@ func (b *Bot) ChooseWaitingFor(waitingFor map[string]any) (map[string]any, bool)
 		}
 	}
 	if selections == nil {
-		selections = chooseInitialCardsPriority(groups)
+		selections = chooseInitialCardsPriority(groups, state)
 	}
 	responses := make([]any, len(groups))
 	for i, group := range groups {
@@ -417,7 +417,7 @@ func (b *Bot) ChooseCardPrompt(waitingFor map[string]any) (map[string]any, bool)
 		}
 	}
 	if selected == nil {
-		selected = chooseCardIndexesPriority(group)
+		selected = chooseCardIndexesPriority(group, state)
 	}
 	cards := []string{}
 	for _, idx := range selected {
@@ -472,24 +472,111 @@ func initialCardGroupFromInput(m map[string]any) InitialCardGroup {
 	return group
 }
 
-func chooseInitialCardsPriority(groups []InitialCardGroup) [][]int {
+func chooseInitialCardsPriority(groups []InitialCardGroup, state *StateSnapshot) [][]int {
 	selections := make([][]int, len(groups))
 	for i, group := range groups {
-		selections[i] = chooseCardIndexesPriority(group)
+		selections[i] = chooseCardIndexesPriority(group, state)
 	}
 	return selections
 }
 
-func chooseCardIndexesPriority(group InitialCardGroup) []int {
-	count := group.Min
-	if initialGroupKind(group) == "project" {
-		count = minInt(group.Max, maxInt(group.Min, 6))
+func chooseCardIndexesPriority(group InitialCardGroup, state *StateSnapshot) []int {
+	type rankedCard struct {
+		idx   int
+		score int
+	}
+	kind := initialGroupKind(group)
+	ranked := make([]rankedCard, 0, len(group.Cards))
+	for idx, card := range group.Cards {
+		detail, ok := parseCardEval("card " + card.Detail)
+		if !ok {
+			detail = CardEval{Name: card.Name, Cost: card.Cost}
+		}
+		if detail.Name == "" {
+			detail.Name = card.Name
+		}
+		if detail.Cost == 0 {
+			detail.Cost = card.Cost
+		}
+		score := cardKeepValue(detail, state)
+		switch kind {
+		case "corporation":
+			if detail.Type == "" {
+				detail.Type = "corporation"
+			}
+			score = cardKeepValue(detail, state)
+		case "prelude":
+			if detail.Type == "" {
+				detail.Type = "prelude"
+			}
+			score = cardKeepValue(detail, state)
+		case "project":
+			score -= 18
+			if score < 35 {
+				score -= 30
+			}
+		}
+		ranked = append(ranked, rankedCard{idx: idx, score: score})
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].score != ranked[j].score {
+			return ranked[i].score > ranked[j].score
+		}
+		return ranked[i].idx < ranked[j].idx
+	})
+	target := group.Min
+	switch kind {
+	case "corporation", "ceo":
+		target = minInt(group.Max, maxInt(group.Min, 1))
+	case "prelude":
+		target = group.Max
+	case "project":
+		target = minInt(group.Max, maxInt(group.Min, 6))
+		if group.Max <= 4 {
+			target = group.Min
+		}
 	}
 	selected := []int{}
-	for idx := 0; idx < count && idx < len(group.Cards); idx++ {
-		selected = append(selected, idx)
+	for _, item := range ranked {
+		if len(selected) >= group.Max {
+			break
+		}
+		if len(selected) >= target && item.score < cardSelectionKeepThreshold(kind, state) {
+			continue
+		}
+		selected = append(selected, item.idx)
 	}
+	for _, item := range ranked {
+		if len(selected) >= group.Min {
+			break
+		}
+		if !containsInt(selected, item.idx) {
+			selected = append(selected, item.idx)
+		}
+	}
+	sort.Ints(selected)
 	return selected
+}
+
+func cardSelectionKeepThreshold(kind string, state *StateSnapshot) int {
+	stage := "mid"
+	if state != nil {
+		stage = gameStage(state)
+	}
+	switch kind {
+	case "project":
+		if stage == "early" {
+			return 42
+		}
+		if stage == "late" {
+			return 58
+		}
+		return 48
+	case "prelude", "corporation", "ceo":
+		return -1 << 20
+	default:
+		return 30
+	}
 }
 
 func cardChoiceDetail(card InitialCard) string {
@@ -520,20 +607,30 @@ func initialGroupKind(group InitialCardGroup) string {
 }
 
 func choosePriority(actions []BotAction, rng *rand.Rand, state *StateSnapshot) BotAction {
-	best := 999
+	best := -1 << 30
 	bestScore := -1 << 30
 	short := make([]BotAction, 0, len(actions))
 	for _, a := range actions {
-		p := priority(a)
 		s := strategicScore(a, state)
-		if p < best || (p == best && s > bestScore) {
-			best, short = p, []BotAction{a}
+		c := deterministicActionScore(a, state)
+		if c > best || (c == best && s > bestScore) {
+			best, short = c, []BotAction{a}
 			bestScore = s
-		} else if p == best && s == bestScore {
+		} else if c == best && s == bestScore {
 			short = append(short, a)
 		}
 	}
 	return short[rng.Intn(len(short))]
+}
+
+func deterministicActionScore(a BotAction, state *StateSnapshot) int {
+	p := priority(a)
+	s := strategicScore(a, state)
+	if p >= 800 || s <= -5000 {
+		return -100000 + s - p
+	}
+	// Keep coarse priority as a bias, but let strategic heuristics override it.
+	return s - p*8
 }
 
 func (ai *AIChooser) Choose(ctx context.Context, state *StateSnapshot, actions []BotAction) (BotAction, error) {
@@ -563,6 +660,33 @@ func (ai *AIChooser) debugf(format string, args ...any) {
 		return
 	}
 	log.Printf(format, args...)
+}
+
+func (ai *AIChooser) debugReasoning(resp openrouter.ChatCompletionResponse) {
+	if !ai.debug {
+		return
+	}
+	if resp.Usage != nil && resp.Usage.CompletionTokenDetails.ReasoningTokens > 0 {
+		ai.debugf("AI reasoning tokens: %d", resp.Usage.CompletionTokenDetails.ReasoningTokens)
+	}
+	for i, choice := range resp.Choices {
+		if choice.Reasoning != nil && strings.TrimSpace(*choice.Reasoning) != "" {
+			ai.debugf("AI reasoning choice %d: %s", i, *choice.Reasoning)
+		}
+		msg := choice.Message
+		if msg.Reasoning != nil && strings.TrimSpace(*msg.Reasoning) != "" {
+			ai.debugf("AI message reasoning choice %d: %s", i, *msg.Reasoning)
+		}
+		if msg.ReasoningContent != nil && strings.TrimSpace(*msg.ReasoningContent) != "" {
+			ai.debugf("AI reasoning content choice %d: %s", i, *msg.ReasoningContent)
+		}
+		if len(choice.ReasoningDetails) > 0 {
+			ai.debugf("AI reasoning details choice %d: %s", i, pretty(choice.ReasoningDetails))
+		}
+		if len(msg.ReasoningDetails) > 0 {
+			ai.debugf("AI message reasoning details choice %d: %s", i, pretty(msg.ReasoningDetails))
+		}
+	}
 }
 
 func (ai *AIChooser) reasoningConfig() *openrouter.ChatCompletionReasoning {
@@ -616,6 +740,7 @@ func (ai *AIChooser) createStructuredCompletion(ctx context.Context, prompt stri
 	if err != nil {
 		return "", err
 	}
+	ai.debugReasoning(resp)
 	if len(resp.Choices) == 0 {
 		return "", fmt.Errorf("OpenRouter returned no choices for structured output mode %s", mode)
 	}
@@ -1694,10 +1819,22 @@ func isOceanTile(tile string) bool {
 }
 
 func num(v any) int {
-	if f, ok := v.(float64); ok {
-		return int(f)
+	switch x := v.(type) {
+	case float64:
+		return int(x)
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case json.Number:
+		n, _ := x.Int64()
+		return int(n)
+	case string:
+		n, _ := strconv.Atoi(strings.TrimSpace(x))
+		return n
+	default:
+		return 0
 	}
-	return 0
 }
 func abs(v int) int {
 	if v < 0 {
@@ -1927,6 +2064,9 @@ func awardActionScore(text string, state *StateSnapshot) int {
 	if state == nil {
 		return 220
 	}
+	if claimableMilestoneExists(state) && gameStage(state) != "late" {
+		return 40
+	}
 	funded := 0
 	for _, a := range state.Awards {
 		if a.FundedBy != "" {
@@ -1957,9 +2097,27 @@ func awardActionScore(text string, state *StateSnapshot) int {
 				score += 140
 			}
 		}
+		if state.My.MC < 20 && stage != "late" {
+			score -= 120
+		}
+		if stage == "late" && a.Rank == 1 {
+			score += 120 + margin*20
+		}
 		return score
 	}
 	return 160
+}
+
+func claimableMilestoneExists(state *StateSnapshot) bool {
+	if state == nil {
+		return false
+	}
+	for _, m := range state.Milestones {
+		if m.ClaimedBy == "" && m.Claimable {
+			return true
+		}
+	}
+	return false
 }
 
 func noMilestonesClaimed(state *StateSnapshot) bool {
@@ -2075,7 +2233,9 @@ func cardKeepValue(card CardEval, state *StateSnapshot) int {
 	}
 	if len(card.Tags) > 0 {
 		score += tagScore(card.Tags, stage)
+		score += tagSynergyScore(card.Tags, state)
 	}
+	score += milestoneCardPressureScore(text, card, state)
 	if card.Cost > 0 {
 		switch stage {
 		case "early":
@@ -2118,6 +2278,9 @@ func cardPlayValue(card CardEval, state *StateSnapshot) int {
 	}
 	if stage == "early" && isPureVP(text, card) {
 		value -= 35
+	}
+	if containsAny(text, "remove", "opponent", "any player") && containsAny(text, "plants", "plant") && exposedOpponentPlants(state) {
+		value += 85
 	}
 	return value
 }
@@ -2241,6 +2404,89 @@ func tagScore(tags []string, stage string) int {
 	return score
 }
 
+func tagSynergyScore(tags []string, state *StateSnapshot) int {
+	if state == nil || len(state.My.Tags) == 0 {
+		return 0
+	}
+	score := 0
+	for _, tag := range tags {
+		tag = strings.ToLower(strings.TrimSpace(tag))
+		count := state.My.Tags[tag]
+		if count == 0 {
+			continue
+		}
+		switch tag {
+		case "science":
+			score += minInt(count, 5) * 8
+		case "earth", "jovian":
+			score += minInt(count, 5) * 7
+		case "building", "space":
+			score += minInt(count, 4) * 5
+		case "plant", "microbe", "animal":
+			score += minInt(count, 4) * 4
+		}
+	}
+	return score
+}
+
+func milestoneCardPressureScore(text string, card CardEval, state *StateSnapshot) int {
+	if state == nil {
+		return 0
+	}
+	score := 0
+	for _, m := range state.Milestones {
+		if m.ClaimedBy != "" || m.Mine < 0 {
+			continue
+		}
+		need := milestoneLikelyThreshold(m.Name)
+		if need <= 0 || m.Mine >= need {
+			continue
+		}
+		if m.BestOther >= m.Mine-1 {
+			switch strings.ToLower(m.Name) {
+			case "builder":
+				if cardHasTag(card, "building") {
+					score += 45
+				}
+			case "planner":
+				if containsAny(text, "draw", "card into your hand", "cards into your hand") {
+					score += 35
+				}
+			case "gardener":
+				if containsAny(text, "plant production", "place a greenery", "greenery tile") {
+					score += 45
+				}
+			case "terraformer":
+				if hasTerraformingText(text) {
+					score += 35
+				}
+			case "mayor":
+				if strings.Contains(text, "city tile") {
+					score += 40
+				}
+			}
+		}
+	}
+	return score
+}
+
+func milestoneLikelyThreshold(name string) int {
+	switch strings.ToLower(name) {
+	case "terraformer":
+		return 35
+	case "mayor":
+		return 3
+	case "gardener":
+		return 3
+	case "builder":
+		return 8
+	case "planner":
+		return 16
+	default:
+		return 0
+	}
+}
+
 func standardProjectScore(card string, state *StateSnapshot) int {
 	stage := "mid"
 	pressure := 0
@@ -2284,7 +2530,7 @@ func standardProjectScore(card string, state *StateSnapshot) int {
 	case "greenery", "greenery:sp":
 		score := 145
 		if oxyLeft > 0 {
-			score += 80 + pressure/2 + oxyLeft*5
+			score += globalStepTempoScore("oxygen", state) + oxyLeft*5
 		}
 		if state != nil && state.My.Cities > 0 {
 			score += 35
@@ -2299,7 +2545,7 @@ func standardProjectScore(card string, state *StateSnapshot) int {
 			return -500
 		}
 		if oceanLeft > 0 {
-			score += 35 + pressure/2 + oceanLeft*12
+			score += globalStepTempoScore("ocean", state) + oceanLeft*12
 		}
 		if state != nil && state.Generation >= 6 && oceanLeft >= 4 {
 			score += 35
@@ -2311,7 +2557,7 @@ func standardProjectScore(card string, state *StateSnapshot) int {
 			return -500
 		}
 		if tempLeft > 0 {
-			score += 35 + pressure/2 + tempLeft*8
+			score += globalStepTempoScore("temperature", state) + tempLeft*8
 		}
 		if exposedOpponentPlants(state) {
 			score += 45
@@ -2328,6 +2574,38 @@ func standardProjectScore(card string, state *StateSnapshot) int {
 		return score
 	}
 	return 60
+}
+
+func globalStepTempoScore(track string, state *StateSnapshot) int {
+	if state == nil {
+		return 45
+	}
+	pressure := terraformingPressure(state)
+	score := 70 + pressure/2
+	switch track {
+	case "temperature":
+		if remainingTemperatureSteps(state) >= remainingOxygenSteps(state) && remainingTemperatureSteps(state) >= remainingOceanSteps(state) {
+			score += 45
+		}
+		if state.Temperature == -2 || state.Temperature == 0 {
+			score += 35
+		}
+	case "oxygen":
+		if remainingOxygenSteps(state) >= remainingTemperatureSteps(state) && remainingOxygenSteps(state) >= remainingOceanSteps(state) {
+			score += 35
+		}
+		if state.Oxygen == 7 {
+			score += 35
+		}
+	case "ocean":
+		if remainingOceanSteps(state) >= remainingTemperatureSteps(state) && remainingOceanSteps(state) >= remainingOxygenSteps(state) {
+			score += 35
+		}
+	}
+	if state.RemainingGlobalStep <= 6 {
+		score += 50
+	}
+	return score
 }
 
 func exposedOpponentPlants(state *StateSnapshot) bool {
@@ -2392,9 +2670,12 @@ func paymentQualityScore(a BotAction, state *StateSnapshot, card CardEval) int {
 	heat := num(p["heat"])
 	plants := num(p["plants"])
 	score -= mc
-	score += steel * 4
-	score += titanium * 5
+	score += steel * 3
+	score += titanium * 4
 	if state != nil {
+		if mc > 0 && state.My.MC-mc < reserveMC(state) {
+			score -= (reserveMC(state) - (state.My.MC - mc)) * 6
+		}
 		if plants > 0 && state.My.Plants >= 7 {
 			score -= plants * 35
 		} else {
@@ -2407,12 +2688,34 @@ func paymentQualityScore(a BotAction, state *StateSnapshot, card CardEval) int {
 		}
 	}
 	if cardHasTag(card, "building") {
-		score += steel * 2
+		score += steel * 4
+	} else if steel > 0 {
+		score -= steel * 3
 	}
 	if cardHasTag(card, "space") {
-		score += titanium * 2
+		score += titanium * 5
+	} else if titanium > 0 {
+		score -= titanium * 4
 	}
 	return score
+}
+
+func reserveMC(state *StateSnapshot) int {
+	if state == nil {
+		return 0
+	}
+	stage := gameStage(state)
+	if stage == "late" {
+		return 0
+	}
+	reserve := 6
+	if claimableMilestoneExists(state) {
+		reserve = 8
+	}
+	if state.My.CardsInHand >= 5 {
+		reserve += 3
+	}
+	return reserve
 }
 
 func placementScore(a BotAction, state *StateSnapshot) int {
@@ -2436,6 +2739,12 @@ func placementScore(a BotAction, state *StateSnapshot) int {
 		score += space.AdjacentMyGreeneries * 25
 		score += space.AdjacentOceans * 12
 		score -= space.AdjacentOpponentCities * 95
+		if state.My.Cities == 0 {
+			score -= 55
+		}
+		if space.AdjacentMyCities > 0 && state.My.Plants >= 6 {
+			score += 25
+		}
 		if space.AdjacentMyCities == 0 && space.AdjacentOpponentCities > 0 {
 			score -= 90
 		}
@@ -2446,6 +2755,9 @@ func placementScore(a BotAction, state *StateSnapshot) int {
 		}
 	case "ocean":
 		score += space.AdjacentOceans * 22
+		if space.AdjacentOceans >= 2 {
+			score += 30
+		}
 		score += terraformingPressure(state) / 4
 	case "volcanic":
 		score += space.AdjacentOpponentGreeneries * 20
@@ -3057,6 +3369,15 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func containsInt(values []int, needle int) bool {
+	for _, value := range values {
+		if value == needle {
+			return true
+		}
+	}
+	return false
 }
 
 func maxInt(a, b int) int {
