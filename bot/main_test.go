@@ -101,6 +101,25 @@ func TestActionSummaryShowsBestCitySite(t *testing.T) {
 	}
 }
 
+func TestCurrentStructuredOutputModeKeepsAutoStrictUntilSuccess(t *testing.T) {
+	ai := &AIChooser{structured: StructuredOutputAuto}
+	if got := ai.currentStructuredOutputMode(); got != StructuredOutputStrict {
+		t.Fatalf("current structured output mode = %q, want strict", got)
+	}
+
+	ai.rememberStructuredOutputMode(StructuredOutputRelaxed)
+	if got := ai.currentStructuredOutputMode(); got != StructuredOutputRelaxed {
+		t.Fatalf("current structured output mode = %q, want relaxed after successful downgrade", got)
+	}
+}
+
+func TestCurrentStructuredOutputModeHonorsForcedMode(t *testing.T) {
+	ai := &AIChooser{structured: StructuredOutputJSON, activeMode: StructuredOutputStrict}
+	if got := ai.currentStructuredOutputMode(); got != StructuredOutputJSON {
+		t.Fatalf("current structured output mode = %q, want forced json", got)
+	}
+}
+
 func cityTestState(spaces map[string]*BoardSpace) *StateSnapshot {
 	state := &StateSnapshot{
 		Generation:          10,

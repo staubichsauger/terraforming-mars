@@ -589,51 +589,42 @@ func (ai *AIChooser) messages(prompt string) []openrouter.ChatCompletionMessage 
 }
 
 func (ai *AIChooser) createStructuredCompletion(ctx context.Context, prompt string, maxTokens int, schemaFormat *openrouter.ChatCompletionResponseFormat) (string, error) {
-	var lastErr error
-	attempts := ai.structuredOutputAttempts()
-	for _, mode := range attempts {
-		req := openrouter.ChatCompletionRequest{
-			Model:       ai.model,
-			Temperature: 0.1,
-			MaxTokens:   maxTokens,
-			Reasoning:   ai.reasoningConfig(),
-			Messages:    ai.messages(prompt),
-		}
-		switch mode {
-		case StructuredOutputStrict:
-			req.Provider = structuredOutputProvider()
-			req.ResponseFormat = schemaFormat
-			req.Plugins = responseHealingPlugins()
-		case StructuredOutputRelaxed:
-			req.ResponseFormat = schemaFormat
-			req.Plugins = responseHealingPlugins()
-		case StructuredOutputJSON:
-			req.ResponseFormat = &openrouter.ChatCompletionResponseFormat{Type: openrouter.ChatCompletionResponseFormatTypeJSONObject}
-			req.Plugins = responseHealingPlugins()
-		case StructuredOutputOff:
-			// Prompt-only JSON. Keep this as the last-resort compatibility mode.
-		}
-		ai.debugf("AI structured output mode: %s", mode)
-		resp, err := ai.client.CreateChatCompletion(ctx, req)
-		if err == nil {
-			if len(resp.Choices) > 0 {
-				content := resp.Choices[0].Message.Content.Text
-				if mode != StructuredOutputOff && !looksLikeJSONObject(content) {
-					err = fmt.Errorf("OpenRouter returned non-JSON content for structured output mode %s: %q", mode, truncate(strings.TrimSpace(content), 80))
-				} else {
-					ai.rememberStructuredOutputMode(mode)
-					return content, nil
-				}
-			} else {
-				err = fmt.Errorf("OpenRouter returned no choices for structured output mode %s", mode)
-			}
-		}
-		lastErr = err
-		if len(attempts) > 1 {
-			log.Printf("AI request with structured output mode %s failed: %v", mode, err)
-		}
+	mode := ai.currentStructuredOutputMode()
+	req := openrouter.ChatCompletionRequest{
+		Model:       ai.model,
+		Temperature: 0.1,
+		MaxTokens:   maxTokens,
+		Reasoning:   ai.reasoningConfig(),
+		Messages:    ai.messages(prompt),
 	}
-	return "", lastErr
+	switch mode {
+	case StructuredOutputStrict:
+		req.Provider = structuredOutputProvider()
+		req.ResponseFormat = schemaFormat
+		req.Plugins = responseHealingPlugins()
+	case StructuredOutputRelaxed:
+		req.ResponseFormat = schemaFormat
+		req.Plugins = responseHealingPlugins()
+	case StructuredOutputJSON:
+		req.ResponseFormat = &openrouter.ChatCompletionResponseFormat{Type: openrouter.ChatCompletionResponseFormatTypeJSONObject}
+		req.Plugins = responseHealingPlugins()
+	case StructuredOutputOff:
+		// Prompt-only JSON. Keep this as the last-resort compatibility mode.
+	}
+	ai.debugf("AI structured output mode: %s", mode)
+	resp, err := ai.client.CreateChatCompletion(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	if len(resp.Choices) == 0 {
+		return "", fmt.Errorf("OpenRouter returned no choices for structured output mode %s", mode)
+	}
+	content := resp.Choices[0].Message.Content.Text
+	if mode != StructuredOutputOff && !looksLikeJSONObject(content) {
+		return "", fmt.Errorf("OpenRouter returned non-JSON content for structured output mode %s: %q", mode, truncate(strings.TrimSpace(content), 80))
+	}
+	ai.rememberStructuredOutputMode(mode)
+	return content, nil
 }
 
 func looksLikeJSONObject(s string) bool {
@@ -656,20 +647,14 @@ func (ai *AIChooser) rememberStructuredOutputMode(mode StructuredOutputMode) {
 	}
 }
 
-func (ai *AIChooser) structuredOutputAttempts() []StructuredOutputMode {
+func (ai *AIChooser) currentStructuredOutputMode() StructuredOutputMode {
 	switch ai.structured {
 	case StructuredOutputAuto:
-		return structuredOutputModesFrom(ai.activeStructuredOutputMode())
-	case StructuredOutputStrict:
-		return []StructuredOutputMode{StructuredOutputStrict}
-	case StructuredOutputRelaxed:
-		return []StructuredOutputMode{StructuredOutputRelaxed}
-	case StructuredOutputJSON:
-		return []StructuredOutputMode{StructuredOutputJSON}
-	case StructuredOutputOff:
-		return []StructuredOutputMode{StructuredOutputOff}
+		return ai.activeStructuredOutputMode()
+	case StructuredOutputStrict, StructuredOutputRelaxed, StructuredOutputJSON, StructuredOutputOff:
+		return ai.structured
 	default:
-		return []StructuredOutputMode{StructuredOutputAuto}
+		return StructuredOutputStrict
 	}
 }
 
@@ -678,16 +663,6 @@ func (ai *AIChooser) activeStructuredOutputMode() StructuredOutputMode {
 		return ai.activeMode
 	}
 	return StructuredOutputStrict
-}
-
-func structuredOutputModesFrom(mode StructuredOutputMode) []StructuredOutputMode {
-	modes := []StructuredOutputMode{StructuredOutputStrict, StructuredOutputRelaxed, StructuredOutputJSON}
-	for idx, candidate := range modes {
-		if candidate == mode {
-			return modes[idx:]
-		}
-	}
-	return modes
 }
 
 func structuredOutputRank(mode StructuredOutputMode) int {

@@ -46,6 +46,6 @@ Card-picking prompts are handled directly from the `waitingFor` card list by ind
 
 `-reasoning-effort` passes OpenRouter's `reasoning.effort` option for models that support reasoning tokens. Valid values are `xhigh`, `high`, `medium`, `low`, `minimal`, and `none`. Leave it unset for the model/provider default.
 
-`-structured-output` controls OpenRouter JSON enforcement. The default `auto` first tries strict JSON schema with `provider.require_parameters`, then retries without `require_parameters`, then falls back to JSON object mode, then prompt-only JSON. If a lower mode succeeds, future prompts start from that mode. Use `strict`, `relaxed`, `json`, or `off` to force a single mode.
+`-structured-output` controls OpenRouter JSON enforcement. The default `auto` starts with strict JSON schema and `provider.require_parameters`. Retries keep the same structured-output mode; if a lower mode has previously succeeded, future prompts start from that mode. Use `strict`, `relaxed`, `json`, or `off` to force a single mode.
 
 This is intentionally small and extensible: replace `strategicScore`, `Choose`, or the AI prompt with richer strategy implementations as the bot becomes smarter.
