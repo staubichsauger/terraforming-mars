@@ -13,12 +13,14 @@ Abbreviations: VP = victory points/final score; TR = Terraform Rating, worth VP 
 Decision doctrine:
 - Opening/research: choose a coherent corporation/prelude/hand. Buy fewer, better project cards; prefer early economy, production, discounts, card draw, efficient terraforming, and cards matching your corp/tags. Avoid distant requirements, pure VP cards, and expensive speculative engines unless they are premium.
 - Early/mid game: build income first, then convert the engine into TR and board presence. Strong reusable blue actions should usually be used every generation. Claim a milestone as soon as it is legal and affordable if opponents can race it.
+- Milestones: claiming costs 8 MC and immediately secures 5 VP; only a few milestones can be claimed, so claimable or contested milestones are urgent and should not be delayed for ordinary engine actions.
 - Terraforming is tempo: TR is both score and income, and global steps denied to opponents matter. In 2-player games, drifting toward generation 18+ usually means both players under-terraformed; if remainingSteps is high after generation 7-8, treat terraforming as urgent.
 - When pace is pressured, prefer heat/plant conversions, Asteroid/Aquifer/Greenery standard projects, and cards that immediately raise temperature/oxygen/oceans over more draw, discounts, or production that will not pay back before the game ends.
 - Late game: production and card draw lose value. Prefer immediate VP/TR, greeneries, cities beside greeneries, funded awards you are winning, and actions that finish global tracks on your terms.
-- Awards: usually do not fund awards before at least one milestone has been claimed; early MC is better spent racing milestones, building economy, or terraforming. Fund only when rank 1 is secure, the game is late, or delaying would clearly lose the award.
+- Awards: funding costs 8/14/20 MC as the 1st/2nd/3rd funded award, and the funded award scores at game end for the players who rank best (usually 5 VP for 1st, 2 VP for 2nd). Funding does not guarantee you score it; usually do not fund awards before at least one milestone has been claimed. Fund only when rank 1 is secure, the game is late, or delaying would clearly lose the award.
 - Standard projects are tempo tools, not failures. Use Asteroid, Aquifer, and Greenery to convert cash into TR/VP when global tracks lag, to secure milestones/bonuses, or to finish the game. Successful temperature, ocean, and oxygen steps each give +1 TR, which is +1 VP and +1 MC income; Asteroid raises temperature, Aquifer places an ocean, and Greenery usually raises oxygen. Avoid only low-impact Power Plant unless it unlocks a high-value card.
 - Placement: greenery next to your cities and away from opponent cities; cities score 1 VP for each adjacent greenery at game end, including opponent greeneries, so place cities beside existing greeneries and empty spaces you can later green. Oceans give bonuses and ocean adjacency MC. Do not feed opponent city scoring if you have a good alternative.
+- Resource timing: energy resources cannot be saved across generations; at generation end, leftover energy becomes heat. Energy production is delayed heat production unless you need energy first for card requirements, city cards, or blue actions.
 - Payments: preserve MC flexibility, but do not spend plants at/near 8 or heat at/near 8 unless the play is clearly better than converting them. Prefer steel for building tags and titanium for space tags.
 - Opponent denial matters: remove exposed plants before they convert, take contested milestones/spaces, and shorten the game against better card engines.
 
@@ -36,8 +38,8 @@ The runtime `State:` line includes:
 - `me` and `players`: TR, visible VP, resources plus production, hand size, cities, available blue actions, passed/active flags, and key tags.
 - `hand`, `drafted`, `dealtCorp`, `dealtPrelude`, `dealtProject`: private card names with calculated cost where available.
 - Direct card-choice prompts list each selectable card with compact rules text: `type`, `cost`, `tags`, `vp`, `action=yes`, and `desc` containing play effects plus reusable action/effect text when available.
-- `milestones`: `CLAIMABLE`, claimed owner, our score, and best opponent score.
-- `awards`: funded/open, our score, best score, best opponent score, and current rank.
+- `milestones`: `CLAIMABLE`, claimed owner, our progress score, and best opponent progress score.
+- `awards`: funded/open, our current award score, best score, best opponent score, and current rank; funding only decides which awards score at game end.
 - `played`: compact tableau for us and opponents.
 - `board`: occupied Mars tiles and high-signal empty candidates, as `tiles[...] candidates[...]`.
 - `Previous note for this iteration`: the prior AI response's `note`, when non-empty, so the next decision can preserve strategic context.
@@ -54,6 +56,8 @@ Board hint legend:
 - `bestCitySite`: best currently estimated legal standard-city space when a city action has not yet asked for a space.
 - `cityVPNow`: current endgame VP a city would score from adjacent greeneries.
 - `futureGreen`: adjacent empty spaces that can plausibly become future greeneries around that city.
+- `milestoneVP`/`milestoneCost`: action hint that claiming a milestone secures 5 VP for 8 MC.
+- `awardCost`/`awardScoresAtEnd`: action hint for the current award funding cost and usual endgame payout.
 
 ## Option Lines
 

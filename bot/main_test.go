@@ -106,6 +106,47 @@ func TestActionSummaryShowsBestCitySite(t *testing.T) {
 	}
 }
 
+func TestActionSummaryShowsMilestoneEconomics(t *testing.T) {
+	state := &StateSnapshot{
+		Milestones: []MilestoneState{{
+			Name:      "Builder",
+			Mine:      8,
+			BestOther: 7,
+			Claimable: true,
+		}},
+	}
+	action := BotAction{
+		Response: map[string]any{"type": "claimMilestone", "milestone": "Builder"},
+		Titles:   []string{"Claim milestone Builder"},
+	}
+
+	summary := actionSummary(action, state)
+	for _, want := range []string{"milestoneVP=5", "milestoneCost=8MC", "milestoneRace=me8/bestOther7", "CLAIMABLE"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("summary %q does not contain %q", summary, want)
+		}
+	}
+}
+
+func TestActionSummaryShowsAwardEconomics(t *testing.T) {
+	state := &StateSnapshot{
+		Awards: []AwardState{
+			{Name: "Miner", FundedBy: "blue"},
+			{Name: "Banker", Mine: 9, BestOther: 6, Rank: 1},
+		},
+	}
+	action := BotAction{
+		Response: map[string]any{"type": "fundAward", "award": "Banker"},
+		Titles:   []string{"Fund award Banker"},
+	}
+
+	summary := actionSummary(action, state)
+	for _, want := range []string{"awardCost=14MC", "awardScoresAtEnd=5VP/2VP", "fundingDoesNotGuaranteeVP", "awardRace=rank1/me9/bestOther6"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("summary %q does not contain %q", summary, want)
+		}
+	}
+}
 func TestChoosePriorityUsesStrategicScoreAcrossPriorityBuckets(t *testing.T) {
 	state := &StateSnapshot{
 		Generation:          9,

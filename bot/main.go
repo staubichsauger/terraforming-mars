@@ -946,12 +946,14 @@ func strategyPrompt(state string, cardInfo string, options string) string {
 		"Decision doctrine:\n" +
 		"- Opening/research: choose a coherent corporation/prelude/hand. Buy fewer, better project cards; prefer early economy, production, discounts, card draw, efficient terraforming, and cards matching your corp/tags. Avoid distant requirements, pure VP cards, and expensive speculative engines unless they are premium.\n" +
 		"- Early/mid game: build income first, then convert the engine into TR and board presence. Strong reusable blue actions should usually be used every generation. Claim a milestone as soon as it is legal and affordable if opponents can race it.\n" +
+		"- Milestones: claiming costs 8 MC and immediately secures 5 VP; only a few milestones can be claimed, so claimable or contested milestones are urgent and should not be delayed for ordinary engine actions.\n" +
 		"- Terraforming is tempo: TR is both score and income, and global steps denied to opponents matter. In 2-player games, drifting toward generation 18+ usually means both players under-terraformed; if remainingSteps is high after generation 7-8, treat terraforming as urgent.\n" +
 		"- When pace is pressured, prefer heat/plant conversions, Asteroid/Aquifer/Greenery standard projects, and cards that immediately raise temperature/oxygen/oceans over more draw, discounts, or production that will not pay back before the game ends.\n" +
 		"- Late game: production and card draw lose value. Prefer immediate VP/TR, greeneries, cities beside greeneries, funded awards you are winning, and actions that finish global tracks on your terms.\n" +
-		"- Awards: usually do not fund awards before at least one milestone has been claimed; early MC is better spent racing milestones, building economy, or terraforming. Fund only when rank 1 is secure, the game is late, or delaying would clearly lose the award.\n" +
+		"- Awards: funding costs 8/14/20 MC as the 1st/2nd/3rd funded award, and the funded award scores at game end for the players who rank best (usually 5 VP for 1st, 2 VP for 2nd). Funding does not guarantee you score it; usually do not fund awards before at least one milestone has been claimed. Fund only when rank 1 is secure, the game is late, or delaying would clearly lose the award.\n" +
 		"- Standard projects are tempo tools, not failures. Use Asteroid, Aquifer, and Greenery to convert cash into TR/VP when global tracks lag, to secure milestones/bonuses, or to finish the game. Successful temperature, ocean, and oxygen steps each give +1 TR, which is +1 VP and +1 MC income; Asteroid raises temperature, Aquifer places an ocean, and Greenery usually raises oxygen. Avoid only low-impact Power Plant unless it unlocks a high-value card.\n" +
 		"- Placement: greenery next to your cities and away from opponent cities; cities score 1 VP for each adjacent greenery at game end, including opponent greeneries, so place cities beside existing greeneries and empty spaces you can later green. Oceans give bonuses and ocean adjacency MC. Do not feed opponent city scoring if you have a good alternative.\n" +
+		"- Resource timing: energy resources cannot be saved across generations; at generation end, leftover energy becomes heat. Energy production is delayed heat production unless you need energy first for card requirements, city cards, or blue actions.\n" +
 		"- Payments: preserve MC flexibility, but do not spend plants at/near 8 or heat at/near 8 unless the play is clearly better than converting them. Prefer steel for building tags and titanium for space tags.\n" +
 		"- Opponent denial matters: remove exposed plants before they convert, take contested milestones/spaces, and shorten the game against better card engines.\n" +
 		"Option fields: p is coarse priority, lower is better. h is local heuristic score, higher is better; use it as advice, not a rule. Choose exactly one legal option. Reply JSON only: {\"choice\":N,\"reason\":\"brief reason\",\"note\":\"next-iteration memory\"}. N is the 0-based option index. Put anything the next iteration should know about decisions, plans, threats, timing, or strategy in note; use an empty string if nothing matters.\n" +
@@ -1892,7 +1894,7 @@ func standardProjectInfo(card string) (string, int, string, bool) {
 	case "sell patents":
 		return "Sell Patents", 0, "Sell any number of cards from hand for 1 MC each.", true
 	case "power plant":
-		return "Power Plant", 11, "Increase your energy production 1 step.", true
+		return "Power Plant", 11, "Increase your energy production 1 step. Energy resources do not carry over as energy: unused energy converts to heat at generation end, so energy production is delayed heat unless needed for cards/actions.", true
 	case "asteroid":
 		return "Asteroid", 14, "Raise temperature 1 step; if temperature can increase, gain +1 TR (+1 VP and +1 MC income); remove up to 3 plants from any player.", true
 	case "aquifer":
@@ -1928,16 +1930,113 @@ func actionSummary(a BotAction, state *StateSnapshot) string {
 	if spaceHint == "" && actionPlacesCity(a, card, details) {
 		cityHint = bestCitySiteSummary(state)
 	}
+	rulesHint := milestoneAwardHint(a, state)
 	if card != "" {
-		return strings.TrimSpace(t + " card=" + card + paymentSummary(a.Response) + " " + spaceHint + " " + cityHint)
+		return strings.TrimSpace(t + " card=" + card + paymentSummary(a.Response) + " " + spaceHint + " " + cityHint + " " + rulesHint)
 	}
 	if len(cards) > 0 {
-		return strings.TrimSpace(t + " cards=" + strings.Join(cards, ",") + " " + spaceHint + " " + cityHint)
+		return strings.TrimSpace(t + " cards=" + strings.Join(cards, ",") + " " + spaceHint + " " + cityHint + " " + rulesHint)
 	}
 	if spaceHint != "" {
 		t = strings.TrimSpace(t + " " + spaceHint)
 	}
+	if rulesHint != "" {
+		t = strings.TrimSpace(t + " " + rulesHint)
+	}
 	return strings.TrimSpace(t + " " + truncate(pretty(stripZeroValues(a.Response)), 160))
+}
+
+func milestoneAwardHint(a BotAction, state *StateSnapshot) string {
+	title := strings.Join(a.Titles, " ")
+	milestone := findString(a.Response, "milestone")
+	if milestone == "" && strings.Contains(normalizeText(title), "milestone") {
+		milestone = trailingNameAfter(title, "milestone")
+	}
+	if milestone != "" {
+		parts := []string{"milestoneVP=5", "milestoneCost=8MC"}
+		if m, ok := findMilestone(state, milestone); ok {
+			parts = append(parts, fmt.Sprintf("milestoneRace=me%s/bestOther%s", scoreString(m.Mine), scoreString(m.BestOther)))
+			if m.Claimable {
+				parts = append(parts, "CLAIMABLE")
+			}
+		}
+		return strings.Join(parts, " ")
+	}
+
+	award := findString(a.Response, "award")
+	if award == "" && strings.Contains(normalizeText(title), "award") {
+		award = trailingNameAfter(title, "award")
+	}
+	if award != "" {
+		parts := []string{
+			fmt.Sprintf("awardCost=%dMC", awardFundingCost(state)),
+			"awardScoresAtEnd=5VP/2VP",
+			"fundingDoesNotGuaranteeVP",
+		}
+		if aw, ok := findAward(state, award); ok {
+			parts = append(parts, fmt.Sprintf("awardRace=rank%d/me%s/bestOther%s", aw.Rank, scoreString(aw.Mine), scoreString(aw.BestOther)))
+		}
+		return strings.Join(parts, " ")
+	}
+	return ""
+}
+
+func trailingNameAfter(title string, marker string) string {
+	fields := strings.Fields(title)
+	for i, field := range fields {
+		field = strings.Trim(strings.ToLower(field), ":> ")
+		if field == marker && i+1 < len(fields) {
+			return strings.Join(fields[i+1:], " ")
+		}
+	}
+	return ""
+}
+
+func findMilestone(state *StateSnapshot, name string) (MilestoneState, bool) {
+	if state == nil {
+		return MilestoneState{}, false
+	}
+	needle := normalizeText(name)
+	for _, m := range state.Milestones {
+		milestone := normalizeText(m.Name)
+		if milestone == needle || strings.Contains(needle, milestone) {
+			return m, true
+		}
+	}
+	return MilestoneState{}, false
+}
+
+func findAward(state *StateSnapshot, name string) (AwardState, bool) {
+	if state == nil {
+		return AwardState{}, false
+	}
+	needle := normalizeText(name)
+	for _, a := range state.Awards {
+		award := normalizeText(a.Name)
+		if award == needle || strings.Contains(needle, award) {
+			return a, true
+		}
+	}
+	return AwardState{}, false
+}
+
+func awardFundingCost(state *StateSnapshot) int {
+	funded := 0
+	if state != nil {
+		for _, a := range state.Awards {
+			if a.FundedBy != "" {
+				funded++
+			}
+		}
+	}
+	switch funded {
+	case 0:
+		return 8
+	case 1:
+		return 14
+	default:
+		return 20
+	}
 }
 
 func spaceActionHint(a BotAction, state *StateSnapshot, id string) string {
