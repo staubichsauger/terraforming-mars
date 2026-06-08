@@ -5,6 +5,7 @@ import {Handler} from './Handler';
 import {Context} from './IHandler';
 import {Request} from '../Request';
 import {Response} from '../Response';
+import {ICard, isIActionCard} from '../cards/ICard';
 
 /**
  * API endpoint intended for external bots.
@@ -38,11 +39,29 @@ export class ApiBotPlayer extends Handler {
     try {
       const player = game.getPlayerById(playerId);
       ctx.ipTracker.addParticipant(playerId, ctx.ip);
-      responses.writeJson(res, ctx, Server.getPlayerModel(player));
+      const model = Server.getPlayerModel(player) as ReturnType<typeof Server.getPlayerModel> & {botTableau?: Array<{color: string, cards: Array<string>}>};
+      model.botTableau = game.playersInGenerationOrder.map((p) => ({
+        color: p.color,
+        cards: Array.from(p.tableau).map(compactCardDetail),
+      }));
+      responses.writeJson(res, ctx, model);
     } catch (err) {
       console.warn(`unable to find bot player ${playerId}`, err);
       responses.notFound(req, res);
       return;
     }
   }
+}
+
+function compactCardDetail(card: ICard): string {
+  const cost = 'cost' in card ? (card as {cost?: number}).cost : undefined;
+  const desc = typeof card.metadata.description === 'string' ? card.metadata.description : '';
+  const vp = card.victoryPoints === undefined ? '' : ` vp=${card.victoryPoints}`;
+  const action = isIActionCard(card) ? ' action=yes' : '';
+  const tags = card.tags.length === 0 ? '' : ` tags=${card.tags.join(',')}`;
+  return `${card.name}: type=${card.type}${cost === undefined ? '' : ` cost=${cost}`}${tags}${vp}${action}${desc === '' ? '' : ` desc=${truncate(desc, 120)}`}`;
+}
+
+function truncate(s: string, max: number): string {
+  return s.length <= max ? s : s.substring(0, max) + '...';
 }

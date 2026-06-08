@@ -6,6 +6,9 @@ import {Request} from '../Request';
 import {Response} from '../Response';
 import {IPlayer} from '../IPlayer';
 import {InputResponse} from '../../common/inputs/InputResponse';
+import {ICard, isIActionCard} from '../cards/ICard';
+import {CardName} from '../../common/cards/CardName';
+import {MAX_TEMPERATURE} from '../../common/constants';
 import {Payment} from '../../common/inputs/Payment';
 import {PlayerInputModel} from '../../common/models/PlayerInputModel';
 import {runId} from '../utils/server-ids';
@@ -75,7 +78,7 @@ export class ApiBotActions extends Handler {
 
 function enumerate(input: PlayerInputModel, player: IPlayer): Array<BotActionModel> {
   const title = typeof input.title === 'string' ? input.title : JSON.stringify(input.title);
-  const wrap = (response: InputResponse): BotActionModel => ({response, titles: [title]});
+  const wrap = (response: InputResponse, extraTitles: Array<string> = []): BotActionModel => ({response, titles: [title, ...cardDetailsFromText(player, title), ...extraTitles]});
   const nest = (action: BotActionModel, response: InputResponse): BotActionModel => ({response, titles: [title, ...action.titles]});
   switch (input.type) {
   case 'or':
@@ -91,12 +94,13 @@ function enumerate(input: PlayerInputModel, player: IPlayer): Array<BotActionMod
   case 'option':
     return [wrap({type: 'option'} as InputResponse)];
   case 'card':
-    return combinations(input.cards.map((card) => card.name), input.min, input.max).map((cards) => wrap({type: 'card', cards} as InputResponse));
+    return combinations(input.cards.map((card) => card.name), input.min, input.max).map((cards) => wrap({type: 'card', cards} as InputResponse, cardDetails(player, cards)));
   case 'projectCard':
     return input.cards
       .filter((card) => card.isDisabled !== true)
+      .filter((card) => usefulStandardProject(player, card.name))
       .filter((card) => (card.calculatedCost ?? 0) <= player.megaCredits)
-      .map((card) => wrap({type: 'projectCard', card: card.name, payment: payment(card.calculatedCost ?? 0)} as InputResponse));
+      .map((card) => wrap({type: 'projectCard', card: card.name, payment: payment(card.calculatedCost ?? 0)} as InputResponse, cardDetails(player, [card.name])));
   case 'space':
     return input.spaces.map((spaceId) => wrap({type: 'space', spaceId} as InputResponse));
   case 'player':
@@ -129,6 +133,53 @@ function enumerate(input: PlayerInputModel, player: IPlayer): Array<BotActionMod
   case 'aresGlobalParameters':
     return [];
   }
+}
+
+function usefulStandardProject(player: IPlayer, name: string): boolean {
+  switch (name) {
+  case CardName.ASTEROID_STANDARD_PROJECT:
+    return player.game.getTemperature() < MAX_TEMPERATURE;
+  case CardName.AQUIFER_STANDARD_PROJECT:
+    return player.game.canAddOcean();
+  default:
+    return true;
+  }
+}
+
+function cardDetailsFromText(player: IPlayer, text: string): Array<string> {
+  const lower = text.toLowerCase();
+  return player.tableau
+    .filter((card) => lower.includes(card.name.toLowerCase()))
+    .map((card) => compactCardDetail(card));
+}
+
+function cardDetails(player: IPlayer, names: ReadonlyArray<string>): Array<string> {
+  const cards = [
+    ...player.cardsInHand,
+    ...player.draftedCards,
+    ...player.dealtProjectCards,
+    ...player.dealtCorporationCards,
+    ...player.dealtPreludeCards,
+    ...player.tableau,
+  ] as Array<ICard>;
+  return names.map((name) => {
+    const card = cards.find((c) => c.name === name);
+    if (card === undefined) return `card ${name}`;
+    return compactCardDetail(card);
+  });
+}
+
+function compactCardDetail(card: ICard): string {
+  const cost = 'cost' in card ? (card as {cost?: number}).cost : undefined;
+  const desc = typeof card.metadata.description === 'string' ? card.metadata.description : '';
+  const vp = card.victoryPoints === undefined ? '' : ` vp=${card.victoryPoints}`;
+  const action = isIActionCard(card) ? ' action=yes' : '';
+  const tags = card.tags.length === 0 ? '' : ` tags=${card.tags.join(',')}`;
+  return `card ${card.name}: type=${card.type}${cost === undefined ? '' : ` cost=${cost}`}${tags}${vp}${action}${desc === '' ? '' : ` desc=${truncate(desc, 180)}`}`;
+}
+
+function truncate(s: string, max: number): string {
+  return s.length <= max ? s : s.substring(0, max) + '...';
 }
 
 function payment(megacredits: number): Payment {
