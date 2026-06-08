@@ -950,7 +950,7 @@ func strategyPrompt(state string, cardInfo string, options string) string {
 		"- When pace is pressured, prefer heat/plant conversions, Asteroid/Aquifer/Greenery standard projects, and cards that immediately raise temperature/oxygen/oceans over more draw, discounts, or production that will not pay back before the game ends.\n" +
 		"- Late game: production and card draw lose value. Prefer immediate VP/TR, greeneries, cities beside greeneries, funded awards you are winning, and actions that finish global tracks on your terms.\n" +
 		"- Awards: usually do not fund awards before at least one milestone has been claimed; early MC is better spent racing milestones, building economy, or terraforming. Fund only when rank 1 is secure, the game is late, or delaying would clearly lose the award.\n" +
-		"- Standard projects are tempo tools, not failures. Use Asteroid, Aquifer, and Greenery to convert cash into TR/VP when global tracks lag, to secure milestones/bonuses, or to finish the game. Avoid only low-impact Power Plant unless it unlocks a high-value card.\n" +
+		"- Standard projects are tempo tools, not failures. Use Asteroid, Aquifer, and Greenery to convert cash into TR/VP when global tracks lag, to secure milestones/bonuses, or to finish the game. Successful temperature, ocean, and oxygen steps each give +1 TR, which is +1 VP and +1 MC income; Asteroid raises temperature, Aquifer places an ocean, and Greenery usually raises oxygen. Avoid only low-impact Power Plant unless it unlocks a high-value card.\n" +
 		"- Placement: greenery next to your cities and away from opponent cities; cities score 1 VP for each adjacent greenery at game end, including opponent greeneries, so place cities beside existing greeneries and empty spaces you can later green. Oceans give bonuses and ocean adjacency MC. Do not feed opponent city scoring if you have a good alternative.\n" +
 		"- Payments: preserve MC flexibility, but do not spend plants at/near 8 or heat at/near 8 unless the play is clearly better than converting them. Prefer steel for building tags and titanium for space tags.\n" +
 		"- Opponent denial matters: remove exposed plants before they convert, take contested milestones/spaces, and shorten the game against better card engines.\n" +
@@ -1894,11 +1894,11 @@ func standardProjectInfo(card string) (string, int, string, bool) {
 	case "power plant":
 		return "Power Plant", 11, "Increase your energy production 1 step.", true
 	case "asteroid":
-		return "Asteroid", 14, "Raise temperature 1 step; remove up to 3 plants from any player.", true
+		return "Asteroid", 14, "Raise temperature 1 step; if temperature can increase, gain +1 TR (+1 VP and +1 MC income); remove up to 3 plants from any player.", true
 	case "aquifer":
-		return "Aquifer", 18, "Place an ocean tile.", true
+		return "Aquifer", 18, "Place an ocean tile; if oceans remain, gain +1 TR (+1 VP and +1 MC income).", true
 	case "greenery":
-		return "Greenery", 23, "Place a greenery tile; raise oxygen 1 step if possible.", true
+		return "Greenery", 23, "Place a greenery tile; if oxygen can increase, raise oxygen 1 step and gain +1 TR (+1 VP and +1 MC income).", true
 	case "city":
 		return "City", 25, "Place a city tile; increase your MC production 1 step. At game end, each city scores 1 VP per adjacent greenery, including opponent greeneries.", true
 	default:
