@@ -9,9 +9,13 @@ import {InputResponse} from '../../common/inputs/InputResponse';
 import {ICard, isIActionCard} from '../cards/ICard';
 import {CardName} from '../../common/cards/CardName';
 import {MAX_TEMPERATURE} from '../../common/constants';
-import {Payment} from '../../common/inputs/Payment';
-import {PlayerInputModel} from '../../common/models/PlayerInputModel';
+import {Payment, PaymentOptions} from '../../common/inputs/Payment';
+import {CardModel} from '../../common/models/CardModel';
+import {PlayerInputModel, SelectOptionModel} from '../../common/models/PlayerInputModel';
 import {runId} from '../utils/server-ids';
+import {Tag} from '../../common/cards/Tag';
+import {Units} from '../../common/Units';
+import {SpendableCardResource, SpendableResource} from '../../common/inputs/Spendable';
 
 export type BotActionModel = {
   response: InputResponse;
@@ -25,11 +29,19 @@ export type BotActionsModel = {
   actions: Array<BotActionModel>;
 };
 
+type BotCardModel = CardModel & {
+  botCardDetail?: string;
+};
+
 const PAYMENT_KEYS: Array<keyof Payment> = [
   'auroraiData', 'floaters', 'heat', 'lunaArchivesScience', 'spireScience',
   'megacredits', 'microbes', 'seeds', 'steel', 'titanium', 'graphene',
   'kuiperAsteroids', 'plants',
 ];
+
+const MAX_CARD_COMBINATIONS = 256;
+const MAX_PAYMENT_CHOICES = 2048;
+const MAX_PRODUCT_ACTIONS = 5000;
 
 /**
  * Complete legal-ish bot actions for the current prompt.
@@ -66,14 +78,72 @@ export class ApiBotActions extends Handler {
       ctx.ipTracker.addParticipant(playerId, ctx.ip);
       const waitingFor = player.getWaitingFor();
       const waitingForModel = waitingFor?.toModel(player);
-      const actions = waitingForModel === undefined ? [] : enumerate(waitingForModel, player);
-      responses.writeJson(res, ctx, {id: player.id, runId, waitingFor: waitingForModel, actions});
+      const botWaitingForModel = waitingForModel === undefined ? undefined : enrichBotCardDetails(waitingForModel, waitingFor, player);
+      const actions = waitingForModel === undefined || directBotResponse(waitingForModel) ? [] : enumerate(waitingForModel, player);
+      responses.writeJson(res, ctx, {id: player.id, runId, waitingFor: botWaitingForModel, actions});
     } catch (err) {
       console.warn(`unable to find bot actions for player ${playerId}`, err);
       responses.notFound(req, res);
       return;
     }
   }
+}
+
+function directBotResponse(input: PlayerInputModel): boolean {
+  return input.type === 'initialCards' || input.type === 'card';
+}
+
+function enrichBotCardDetails(input: PlayerInputModel, source: unknown, player: IPlayer): PlayerInputModel {
+  switch (input.type) {
+  case 'initialCards': {
+    const sourceOptions = sourceOptionInputs(source);
+    return {
+      ...input,
+      options: input.options.map((option, index) => enrichBotCardDetails(option, sourceOptions[index], player)),
+    };
+  }
+  case 'or':
+  case 'and': {
+    const sourceOptions = sourceOptionInputs(source);
+    return {
+      ...input,
+      options: input.options.map((option, index) => enrichBotCardDetails(option, sourceOptions[index], player)),
+    };
+  }
+  case 'card': {
+    const cards = sourceCards(source);
+    return {
+      ...input,
+      cards: input.cards.map((card, index): BotCardModel => ({
+        ...card,
+        botCardDetail: compactCardDetailForModel(player, card, cards[index]),
+      })),
+    };
+  }
+  default:
+    return input;
+  }
+}
+
+function sourceOptionInputs(source: unknown): ReadonlyArray<unknown> {
+  const options = (source as {options?: unknown} | undefined)?.options;
+  return Array.isArray(options) ? options : [];
+}
+
+function sourceCards(source: unknown): ReadonlyArray<ICard> {
+  const cards = (source as {cards?: unknown} | undefined)?.cards;
+  return Array.isArray(cards) ? cards as ReadonlyArray<ICard> : [];
+}
+
+function compactCardDetailForModel(player: IPlayer, model: CardModel, sourceCard: ICard | undefined): string {
+  if (sourceCard !== undefined && sourceCard.name === model.name) {
+    return compactCardDetail(sourceCard);
+  }
+  const card = findKnownCard(player, model.name);
+  if (card !== undefined) {
+    return compactCardDetail(card);
+  }
+  return `card ${model.name}${model.calculatedCost === undefined ? '' : ` cost=${model.calculatedCost}`}`;
 }
 
 function enumerate(input: PlayerInputModel, player: IPlayer): Array<BotActionModel> {
@@ -85,22 +155,25 @@ function enumerate(input: PlayerInputModel, player: IPlayer): Array<BotActionMod
     return input.options.flatMap((option, index) => enumerate(option, player).map((action) => nest(action, {type: 'or', index, response: action.response} as InputResponse)));
   case 'and': {
     const lists = input.options.map((option) => enumerate(option, player));
-    return product(lists).map((actions) => ({response: {type: 'and', responses: actions.map((action) => action.response)} as InputResponse, titles: [title, ...actions.flatMap((action) => action.titles)]}));
+    return product(lists, MAX_PRODUCT_ACTIONS).map((actions) => ({response: {type: 'and', responses: actions.map((action) => action.response)} as InputResponse, titles: [title, ...actions.flatMap((action) => action.titles)]}));
   }
   case 'initialCards': {
-    const lists = input.options.map((option) => enumerate(option, player));
-    return product(lists).map((actions) => ({response: {type: 'initialCards', responses: actions.map((action) => action.response)} as InputResponse, titles: [title, ...actions.flatMap((action) => action.titles)]}));
+    // Initial setup has multiple independent card pickers. Expanding them into
+    // a cross-product can create millions of actions for variants with larger
+    // setup hands. External bots should read waitingFor.options and construct
+    // the initialCards response directly from card indexes/names.
+    return [];
   }
   case 'option':
-    return [wrap({type: 'option'} as InputResponse)];
+    return usefulSelectOption(input) ? [wrap({type: 'option'} as InputResponse)] : [];
   case 'card':
-    return combinations(input.cards.map((card) => card.name), input.min, input.max).map((cards) => wrap({type: 'card', cards} as InputResponse, cardDetails(player, cards)));
+    return combinations(input.cards.map((card) => card.name), input.min, input.max, MAX_CARD_COMBINATIONS, title).map((cards) => wrap({type: 'card', cards} as InputResponse, cardDetails(player, cards)));
   case 'projectCard':
     return input.cards
       .filter((card) => card.isDisabled !== true)
       .filter((card) => usefulStandardProject(player, card.name))
-      .filter((card) => (card.calculatedCost ?? 0) <= player.megaCredits)
-      .map((card) => wrap({type: 'projectCard', card: card.name, payment: payment(card.calculatedCost ?? 0)} as InputResponse, cardDetails(player, [card.name])));
+      .flatMap((card) => paymentChoices(card.calculatedCost ?? 0, projectPaymentOptions(player, card, input.paymentOptions), player, card.reserveUnits)
+        .map((p) => wrap({type: 'projectCard', card: card.name, payment: p} as InputResponse, cardDetails(player, [card.name]))));
   case 'space':
     return input.spaces.map((spaceId) => wrap({type: 'space', spaceId} as InputResponse));
   case 'player':
@@ -111,7 +184,9 @@ function enumerate(input: PlayerInputModel, player: IPlayer): Array<BotActionMod
     return input.parties.map((partyName) => wrap({type: 'party', partyName} as InputResponse));
   case 'amount': {
     const rv: Array<BotActionModel> = [];
-    for (let amount = input.min; amount <= input.max; amount++) rv.push(wrap({type: 'amount', amount} as InputResponse));
+    for (let amount = input.min; amount <= input.max; amount++) {
+      rv.push(wrap({type: 'amount', amount} as InputResponse));
+    }
     return rv;
   }
   case 'payment':
@@ -129,7 +204,7 @@ function enumerate(input: PlayerInputModel, player: IPlayer): Array<BotActionMod
   case 'productionToLose':
     return [wrap({type: 'productionToLose', units: units()} as InputResponse)];
   case 'claimedUndergroundToken':
-    return combinations(input.tokens.map((_, idx) => idx), input.min, input.max).map((selected) => wrap({type: 'claimedUndergroundToken', selected} as InputResponse));
+    return combinations(input.tokens.map((_, idx) => idx), input.min, input.max, MAX_CARD_COMBINATIONS, title).map((selected) => wrap({type: 'claimedUndergroundToken', selected} as InputResponse));
   case 'aresGlobalParameters':
     return [];
   }
@@ -146,6 +221,10 @@ function usefulStandardProject(player: IPlayer, name: string): boolean {
   }
 }
 
+function usefulSelectOption(input: SelectOptionModel): boolean {
+  return !(input.buttonLabel === 'Convert heat' && input.warnings?.includes('maxtemp') === true);
+}
+
 function cardDetailsFromText(player: IPlayer, text: string): Array<string> {
   const lower = text.toLowerCase();
   return player.tableau
@@ -154,6 +233,16 @@ function cardDetailsFromText(player: IPlayer, text: string): Array<string> {
 }
 
 function cardDetails(player: IPlayer, names: ReadonlyArray<string>): Array<string> {
+  return names.map((name) => {
+    const card = findKnownCard(player, name);
+    if (card === undefined) {
+      return `card ${name}`;
+    }
+    return compactCardDetail(card);
+  });
+}
+
+function findKnownCard(player: IPlayer, name: string): ICard | undefined {
   const cards = [
     ...player.cardsInHand,
     ...player.draftedCards,
@@ -162,20 +251,54 @@ function cardDetails(player: IPlayer, names: ReadonlyArray<string>): Array<strin
     ...player.dealtPreludeCards,
     ...player.tableau,
   ] as Array<ICard>;
-  return names.map((name) => {
-    const card = cards.find((c) => c.name === name);
-    if (card === undefined) return `card ${name}`;
-    return compactCardDetail(card);
-  });
+  return cards.find((card) => card.name === name);
 }
 
 function compactCardDetail(card: ICard): string {
   const cost = 'cost' in card ? (card as {cost?: number}).cost : undefined;
-  const desc = typeof card.metadata.description === 'string' ? card.metadata.description : '';
+  const desc = compactCardRulesText(card);
   const vp = card.victoryPoints === undefined ? '' : ` vp=${card.victoryPoints}`;
   const action = isIActionCard(card) ? ' action=yes' : '';
   const tags = card.tags.length === 0 ? '' : ` tags=${card.tags.join(',')}`;
-  return `card ${card.name}: type=${card.type}${cost === undefined ? '' : ` cost=${cost}`}${tags}${vp}${action}${desc === '' ? '' : ` desc=${truncate(desc, 180)}`}`;
+  return `card ${card.name}: type=${card.type}${cost === undefined ? '' : ` cost=${cost}`}${tags}${vp}${action}${desc === '' ? '' : ` desc=${truncate(desc, 260)}`}`;
+}
+
+function compactCardRulesText(card: ICard): string {
+  const parts: Array<string> = [];
+  if (typeof card.metadata.description === 'string') {
+    parts.push(card.metadata.description);
+  }
+  for (const text of renderDescriptions(card.metadata.renderData)) {
+    if (!parts.includes(text)) {
+      parts.push(text);
+    }
+  }
+  return parts.join(' ');
+}
+
+function renderDescriptions(value: unknown): Array<string> {
+  const out: Array<string> = [];
+  const walk = (item: unknown) => {
+    if (typeof item === 'string') {
+      const text = item.trim();
+      if (text.startsWith('Action:') || text.startsWith('Effect:')) {
+        out.push(text);
+      }
+      return;
+    }
+    if (Array.isArray(item)) {
+      item.forEach(walk);
+      return;
+    }
+    if (item !== null && typeof item === 'object') {
+      const rows = (item as {rows?: unknown}).rows;
+      if (rows !== undefined) {
+        walk(rows);
+      }
+    }
+  };
+  walk(value);
+  return Array.from(new Set(out));
 }
 
 function truncate(s: string, max: number): string {
@@ -190,32 +313,83 @@ function payment(megacredits: number): Payment {
 
 function emptyPayment(): Payment {
   const p = {} as Payment;
-  for (const key of PAYMENT_KEYS) p[key] = 0;
+  for (const key of PAYMENT_KEYS) {
+    p[key] = 0;
+  }
   return p;
 }
 
-function paymentChoices(amount: number, options: Record<string, boolean | undefined>, player: IPlayer): Array<Payment> {
-  const steelMax = options.steel === true ? player.steel : 0;
-  const titaniumMax = options.titanium === true ? player.titanium : 0;
-  const heatMax = options.heat === true ? player.heat : 0;
-  const plantMax = options.plants === true ? player.plants : 0;
+function projectPaymentOptions(player: IPlayer, card: CardModel, base: Partial<PaymentOptions>): Partial<PaymentOptions> {
+  const sourceCard = findKnownCard(player, card.name);
+  const tags = sourceCard?.tags ?? [];
+  const standardProjectCanPayWith = card.standardProjectCanPayWith;
+  return {
+    ...base,
+    steel: standardProjectCanPayWith?.steel === true ||
+      player.lastCardPlayed === CardName.LAST_RESORT_INGENUITY ||
+      tags.includes(Tag.BUILDING),
+    titanium: standardProjectCanPayWith?.titanium === true ||
+      player.lastCardPlayed === CardName.LAST_RESORT_INGENUITY ||
+      tags.includes(Tag.SPACE),
+    plants: tags.includes(Tag.BUILDING) && base.plants === true,
+    microbes: tags.includes(Tag.PLANT),
+    floaters: tags.includes(Tag.VENUS),
+    lunaArchivesScience: tags.includes(Tag.MOON),
+    spireScience: standardProjectCanPayWith !== undefined,
+    seeds: standardProjectCanPayWith?.seeds === true ||
+      tags.includes(Tag.PLANT) ||
+      card.name === CardName.GREENERY_STANDARD_PROJECT,
+    auroraiData: standardProjectCanPayWith !== undefined,
+    graphene: tags.includes(Tag.CITY) || tags.includes(Tag.SPACE),
+    kuiperAsteroids: standardProjectCanPayWith?.kuiperAsteroids === true ||
+      card.name === CardName.AQUIFER_STANDARD_PROJECT ||
+      card.name === CardName.ASTEROID_STANDARD_PROJECT,
+  };
+}
+
+function paymentChoices(amount: number, options: Record<string, boolean | undefined>, player: IPlayer, reserveUnits: Readonly<Units> = Units.EMPTY): Array<Payment> {
+  const megaCreditsMax = Math.max(0, player.megaCredits - reserveUnits.megacredits);
+  const resources = PAYMENT_KEYS
+    .filter((key): key is Exclude<keyof Payment, 'megacredits'> => key !== 'megacredits')
+    .map((key) => ({key, max: paymentResourceMax(key, amount, options, player, reserveUnits)}))
+    .filter((resource) => resource.max > 0);
   const choices: Array<Payment> = [];
-  for (let steel = 0; steel <= steelMax; steel++) {
-    for (let titanium = 0; titanium <= titaniumMax; titanium++) {
-      for (let heat = 0; heat <= heatMax; heat++) {
-        for (let plants = 0; plants <= plantMax; plants++) {
-          const paid = steel * player.getSteelValue() + titanium * player.getTitaniumValue() + heat + plants;
-          const megacredits = amount - paid;
-          if (megacredits < 0 || megacredits > player.megaCredits) continue;
-          const p = payment(megacredits);
-          p.steel = steel;
-          p.titanium = titanium;
-          p.heat = heat;
-          p.plants = plants;
-          choices.push(p);
+
+  const visit = (index: number, nonMcPayment: Payment) => {
+    if (choices.length >= MAX_PAYMENT_CHOICES) {
+      return;
+    }
+    if (index === resources.length) {
+      const paid = player.payingAmount(nonMcPayment, options);
+      const megacredits = amount - paid;
+      if (megacredits < 0 || megacredits > megaCreditsMax) {
+        return;
+      }
+      const p = {...nonMcPayment, megacredits};
+      if (player.canSpend(p, reserveUnits) && player.payingAmount(p, options) >= amount) {
+        choices.push(p);
+      }
+      return;
+    }
+
+    const {key, max} = resources[index];
+    for (let count = max; count >= 0; count--) {
+      nonMcPayment[key] = count;
+      if (player.payingAmount(nonMcPayment, options) <= amount) {
+        visit(index + 1, nonMcPayment);
+        if (choices.length >= MAX_PAYMENT_CHOICES) {
+          return;
         }
       }
     }
+    nonMcPayment[key] = 0;
+  };
+
+  visit(0, payment(0));
+
+  const mcOnly = payment(amount);
+  if (amount <= megaCreditsMax && !choices.some((choice) => samePayment(choice, mcOnly))) {
+    choices.push(mcOnly);
   }
   // Prefer spending non-MC resources for card actions, but keep all legal options
   // available for bots with smarter future strategies.
@@ -223,27 +397,128 @@ function paymentChoices(amount: number, options: Record<string, boolean | undefi
   return choices;
 }
 
+function paymentResourceMax(key: Exclude<keyof Payment, 'megacredits'>, amount: number, options: Record<string, boolean | undefined>, player: IPlayer, reserveUnits: Readonly<Units>): number {
+  if (!canUsePaymentResource(key, options)) {
+    return 0;
+  }
+  const value = paymentResourceValue(key, options, player);
+  if (value <= 0) {
+    return 0;
+  }
+  const available = paymentResourceAvailable(key, player, reserveUnits);
+  return Math.min(available, Math.ceil(amount / value));
+}
+
+function canUsePaymentResource(key: Exclude<keyof Payment, 'megacredits'>, options: Record<string, boolean | undefined>): boolean {
+  if (key === 'titanium') {
+    return options.titanium === true || options.lunaTradeFederationTitanium === true;
+  }
+  return options[key] === true;
+}
+
+function paymentResourceValue(key: Exclude<keyof Payment, 'megacredits'>, options: Record<string, boolean | undefined>, player: IPlayer): number {
+  const p = payment(0);
+  p[key] = 1;
+  return player.payingAmount(p, options);
+}
+
+function paymentResourceAvailable(key: Exclude<keyof Payment, 'megacredits'>, player: IPlayer, reserveUnits: Readonly<Units>): number {
+  switch (key) {
+  case 'steel':
+    return Math.max(0, player.steel - reserveUnits.steel);
+  case 'titanium':
+    return Math.max(0, player.titanium - reserveUnits.titanium);
+  case 'heat':
+    return Math.max(0, player.availableHeat() - reserveUnits.heat);
+  case 'plants':
+    return Math.max(0, player.plants - reserveUnits.plants);
+  default:
+    return player.getSpendable(key as SpendableCardResource);
+  }
+}
+
+function samePayment(a: Payment, b: Payment): boolean {
+  return PAYMENT_KEYS.every((key: SpendableResource) => a[key] === b[key]);
+}
+
 function units() {
   return {megacredits: 0, steel: 0, titanium: 0, plants: 0, energy: 0, heat: 0};
 }
 
-function product<T>(lists: Array<Array<T>>): Array<Array<T>> {
-  if (lists.some((list) => list.length === 0)) return [];
-  return lists.reduce<Array<Array<T>>>((acc, list) => acc.flatMap((prefix) => list.map((item) => [...prefix, item])), [[]]);
+function product<T>(lists: Array<Array<T>>, limit: number): Array<Array<T>> {
+  if (lists.some((list) => list.length === 0)) {
+    return [];
+  }
+  let rv: Array<Array<T>> = [[]];
+  for (const list of lists) {
+    const next: Array<Array<T>> = [];
+    for (const prefix of rv) {
+      for (const item of list) {
+        next.push([...prefix, item]);
+        if (next.length >= limit) {
+          return next;
+        }
+      }
+    }
+    rv = next;
+  }
+  return rv;
 }
 
-function combinations<T>(items: ReadonlyArray<T>, min: number, max: number): Array<Array<T>> {
+function combinations<T>(items: ReadonlyArray<T>, min: number, max: number, limit: number, title: string): Array<Array<T>> {
   const cappedMax = Math.min(max, items.length);
   const rv: Array<Array<T>> = [];
-  function visit(start: number, chosen: Array<T>) {
-    if (chosen.length >= min) rv.push([...chosen]);
-    if (chosen.length === cappedMax) return;
-    for (let idx = start; idx < items.length; idx++) {
+  const counts = combinationCounts(min, cappedMax, title);
+  function visit(start: number, chosen: Array<T>, target: number) {
+    if (rv.length >= limit) {
+      return;
+    }
+    if (chosen.length === target) {
+      rv.push([...chosen]);
+      return;
+    }
+    const remaining = target - chosen.length;
+    const lastStart = items.length - remaining;
+    for (let idx = start; idx <= lastStart; idx++) {
       chosen.push(items[idx]);
-      visit(idx + 1, chosen);
+      visit(idx + 1, chosen, target);
       chosen.pop();
+      if (rv.length >= limit) {
+        return;
+      }
     }
   }
-  visit(0, []);
+  for (const count of counts) {
+    visit(0, [], count);
+    if (rv.length >= limit) {
+      return rv;
+    }
+  }
   return rv;
+}
+
+function combinationCounts(min: number, max: number, title: string): Array<number> {
+  const lower = Math.max(0, min);
+  const upper = Math.max(lower, max);
+  const lowerTitle = title.toLowerCase();
+  if (lowerTitle.includes('select project cards')) {
+    const target = Math.min(upper, Math.max(lower, 6));
+    const counts: Array<number> = [];
+    for (let distance = 0; distance <= Math.max(target - lower, upper - target); distance++) {
+      const high = target + distance;
+      if (high <= upper) {
+        counts.push(high);
+      }
+      const low = target - distance;
+      if (distance !== 0 && low >= lower) {
+        counts.push(low);
+      }
+    }
+    return counts;
+  }
+  const counts: Array<number> = [];
+  for (let count = lower; count <= upper; count++) {
+    counts.push(count);
+  }
+  return counts;
 }

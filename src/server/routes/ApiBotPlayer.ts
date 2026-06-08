@@ -55,11 +55,49 @@ export class ApiBotPlayer extends Handler {
 
 function compactCardDetail(card: ICard): string {
   const cost = 'cost' in card ? (card as {cost?: number}).cost : undefined;
-  const desc = typeof card.metadata.description === 'string' ? card.metadata.description : '';
+  const desc = compactCardRulesText(card);
   const vp = card.victoryPoints === undefined ? '' : ` vp=${card.victoryPoints}`;
   const action = isIActionCard(card) ? ' action=yes' : '';
   const tags = card.tags.length === 0 ? '' : ` tags=${card.tags.join(',')}`;
-  return `${card.name}: type=${card.type}${cost === undefined ? '' : ` cost=${cost}`}${tags}${vp}${action}${desc === '' ? '' : ` desc=${truncate(desc, 120)}`}`;
+  return `${card.name}: type=${card.type}${cost === undefined ? '' : ` cost=${cost}`}${tags}${vp}${action}${desc === '' ? '' : ` desc=${truncate(desc, 260)}`}`;
+}
+
+function compactCardRulesText(card: ICard): string {
+  const parts: Array<string> = [];
+  if (typeof card.metadata.description === 'string') {
+    parts.push(card.metadata.description);
+  }
+  for (const text of renderDescriptions(card.metadata.renderData)) {
+    if (!parts.includes(text)) {
+      parts.push(text);
+    }
+  }
+  return parts.join(' ');
+}
+
+function renderDescriptions(value: unknown): Array<string> {
+  const out: Array<string> = [];
+  const walk = (item: unknown) => {
+    if (typeof item === 'string') {
+      const text = item.trim();
+      if (text.startsWith('Action:') || text.startsWith('Effect:')) {
+        out.push(text);
+      }
+      return;
+    }
+    if (Array.isArray(item)) {
+      item.forEach(walk);
+      return;
+    }
+    if (item !== null && typeof item === 'object') {
+      const rows = (item as {rows?: unknown}).rows;
+      if (rows !== undefined) {
+        walk(rows);
+      }
+    }
+  };
+  walk(value);
+  return Array.from(new Set(out));
 }
 
 function truncate(s: string, max: number): string {

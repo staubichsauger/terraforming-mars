@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,18 +28,43 @@ const (
 	StrategyAI       Strategy = "ai"
 )
 
+type StructuredOutputMode string
+
+const (
+	StructuredOutputAuto    StructuredOutputMode = "auto"
+	StructuredOutputStrict  StructuredOutputMode = "strict"
+	StructuredOutputRelaxed StructuredOutputMode = "relaxed"
+	StructuredOutputJSON    StructuredOutputMode = "json"
+	StructuredOutputOff     StructuredOutputMode = "off"
+)
+
 type Bot struct {
 	baseURL, playerID string
 	client            *http.Client
 	rng               *rand.Rand
 	strategy          Strategy
 	ai                *AIChooser
+	debugLogFile      *os.File
 }
 
 type BotAction struct {
 	Response map[string]any `json:"response"`
 	Titles   []string       `json:"titles"`
 }
+
+type InitialCardGroup struct {
+	Title string
+	Min   int
+	Max   int
+	Cards []InitialCard
+}
+
+type InitialCard struct {
+	Name   string
+	Cost   int
+	Detail string
+}
+
 type ActionsModel struct {
 	ID         string         `json:"id"`
 	RunID      any            `json:"runId"`
@@ -49,13 +73,105 @@ type ActionsModel struct {
 }
 
 type AIChooser struct {
-	client     *openrouter.Client
-	model      string
-	maxOptions int
-	debug      bool
-	timeout    time.Duration
-	retries    int
+	client      *openrouter.Client
+	model       string
+	maxOptions  int
+	debug       bool
+	debugLog    *log.Logger
+	reasoning   string
+	structured  StructuredOutputMode
+	activeMode  StructuredOutputMode
+	timeout     time.Duration
+	retries     int
+	lastNote    string
+	personality string
 }
+
+type StateSnapshot struct {
+	Summary             string
+	Generation          int
+	Phase               string
+	Temperature         int
+	Oxygen              int
+	Oceans              int
+	RemainingGlobalStep int
+	My                  PlayerSnapshot
+	Players             []PlayerSnapshot
+	Milestones          []MilestoneState
+	Awards              []AwardState
+	Board               BoardAnalysis
+}
+
+type BoardAnalysis struct {
+	Spaces map[string]*BoardSpace
+}
+
+type BoardSpace struct {
+	ID        string
+	X, Y      int
+	SpaceType string
+	Bonus     []string
+	TileType  string
+	Color     string
+	Highlight string
+	Adjacent  []string
+
+	AdjacentMyCities           int
+	AdjacentOpponentCities     int
+	AdjacentMyGreeneries       int
+	AdjacentOpponentGreeneries int
+	AdjacentOceans             int
+	AdjacentEmpty              int
+}
+
+type CitySiteEstimate struct {
+	Space          *BoardSpace
+	Score          int
+	CurrentVP      int
+	FutureGreenery int
+}
+
+type PlayerSnapshot struct {
+	Color                                     string
+	TR, VP                                    int
+	MC, Steel, Titanium, Plants, Energy, Heat int
+	MCProd, SteelProd, TitaniumProd           int
+	PlantProd, EnergyProd, HeatProd           int
+	CardsInHand, Cities, BlueActions          int
+	Passed, Active                            bool
+	Tags                                      map[string]int
+}
+
+type MilestoneState struct {
+	Name            string
+	ClaimedBy       string
+	Mine, BestOther int
+	Claimable       bool
+}
+
+type AwardState struct {
+	Name                  string
+	FundedBy              string
+	Mine, Best, BestOther int
+	Rank                  int
+}
+
+type CardEval struct {
+	Name      string
+	Type      string
+	Cost      int
+	Tags      []string
+	VP        int
+	SpecialVP bool
+	Action    bool
+	Desc      string
+}
+
+const (
+	maxTemperature = 8
+	maxOxygen      = 14
+	maxOceans      = 9
+)
 
 func main() {
 	playerURL := flag.String("url", "", "Terraforming Mars player URL, e.g. http://localhost:8080/player?id=...")
@@ -65,15 +181,22 @@ func main() {
 	model := flag.String("model", getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini"), "OpenRouter model for -strategy ai")
 	maxAIOptions := flag.Int("ai-options", 80, "maximum options sent to AI after priority prefiltering")
 	debugAI := flag.Bool("debug-ai", false, "log OpenRouter prompts and raw responses")
+	debugToLog := flag.String("debug-to-log", "", "write AI debug prompts and raw responses to this log file instead of normal logs; implies -debug-ai")
+	reasoningEffort := flag.String("reasoning-effort", "", "OpenRouter reasoning effort for supported models: xhigh, high, medium, low, minimal, none")
+	structuredOutput := flag.String("structured-output", "auto", "structured output mode: auto, strict, relaxed, json, off")
 	aiTimeout := flag.Duration("ai-timeout", 30*time.Second, "timeout per OpenRouter request")
 	aiRetries := flag.Int("ai-retries", 2, "OpenRouter retries after the first failed attempt")
+	personalityPath := flag.String("personality", "", "path to a personality prompt file for -strategy ai")
 	flag.Parse()
 	if *playerURL == "" {
 		log.Fatal("missing -url")
 	}
-	bot, err := NewBot(*playerURL, *seed, Strategy(*strategy), *model, *maxAIOptions, *debugAI, *aiTimeout, *aiRetries)
+	bot, err := NewBot(*playerURL, *seed, Strategy(*strategy), *model, *maxAIOptions, *debugAI, *debugToLog, *reasoningEffort, *structuredOutput, *aiTimeout, *aiRetries, *personalityPath)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if bot.debugLogFile != nil {
+		defer bot.debugLogFile.Close()
 	}
 	log.Printf("bot connected for player %s at %s using %s", bot.playerID, bot.baseURL, bot.strategy)
 	for {
@@ -96,12 +219,20 @@ func main() {
 			if err := bot.Post(resp); err != nil {
 				log.Printf("post failed: %v", err)
 			}
+		} else if resp, ok := bot.ChooseWaitingFor(actions.WaitingFor); ok {
+			if actions.RunID != nil {
+				resp["runId"] = actions.RunID
+			}
+			log.Printf("playing direct response for %s: %s", actions.WaitingFor["type"], pretty(resp))
+			if err := bot.Post(resp); err != nil {
+				log.Printf("post failed: %v", err)
+			}
 		}
 		time.Sleep(*poll)
 	}
 }
 
-func NewBot(playerURL string, seed int64, strategy Strategy, model string, maxAIOptions int, debugAI bool, aiTimeout time.Duration, aiRetries int) (*Bot, error) {
+func NewBot(playerURL string, seed int64, strategy Strategy, model string, maxAIOptions int, debugAI bool, debugLogPath string, reasoningEffort string, structuredOutput string, aiTimeout time.Duration, aiRetries int, personalityPath string) (*Bot, error) {
 	u, err := url.Parse(playerURL)
 	if err != nil {
 		return nil, err
@@ -122,7 +253,34 @@ func NewBot(playerURL string, seed int64, strategy Strategy, model string, maxAI
 		if key == "" {
 			return nil, fmt.Errorf("OPENROUTER_API_KEY is required for -strategy ai")
 		}
-		bot.ai = &AIChooser{client: openrouter.NewClient(key, openrouter.WithXTitle("Terraforming Mars Bot")), model: model, maxOptions: maxAIOptions, debug: debugAI, timeout: aiTimeout, retries: aiRetries}
+		if err := validateReasoningEffort(reasoningEffort); err != nil {
+			return nil, err
+		}
+		structuredMode, err := parseStructuredOutputMode(structuredOutput)
+		if err != nil {
+			return nil, err
+		}
+		personality := ""
+		if personalityPath != "" {
+			body, err := os.ReadFile(personalityPath)
+			if err != nil {
+				return nil, fmt.Errorf("read personality file %q: %w", personalityPath, err)
+			}
+			personality = strings.TrimSpace(string(body))
+			log.Printf("AI personality loaded from %s", personalityPath)
+		}
+		var debugLog *log.Logger
+		if debugLogPath != "" {
+			f, err := os.OpenFile(debugLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+			if err != nil {
+				return nil, fmt.Errorf("open debug log %q: %w", debugLogPath, err)
+			}
+			bot.debugLogFile = f
+			debugLog = log.New(f, "", log.LstdFlags)
+			debugAI = true
+			log.Printf("AI debug prompts/responses logging to %s", debugLogPath)
+		}
+		bot.ai = &AIChooser{client: openrouter.NewClient(key, openrouter.WithXTitle("Terraforming Mars Bot")), model: model, maxOptions: maxAIOptions, debug: debugAI, debugLog: debugLog, reasoning: reasoningEffort, structured: structuredMode, timeout: aiTimeout, retries: aiRetries, personality: personality}
 	}
 	return bot, nil
 }
@@ -142,63 +300,243 @@ func (b *Bot) FetchActions() (*ActionsModel, error) {
 	return &model, json.NewDecoder(res.Body).Decode(&model)
 }
 
-func (b *Bot) FetchStateSummary() string {
+func (b *Bot) FetchState() *StateSnapshot {
 	u := fmt.Sprintf("%s/api/bot/player?id=%s", b.baseURL, url.QueryEscape(b.playerID))
 	res, err := b.client.Get(u)
 	if err != nil {
-		return "state unavailable"
+		return &StateSnapshot{Summary: "state unavailable"}
 	}
 	defer res.Body.Close()
 	var d map[string]any
 	if json.NewDecoder(res.Body).Decode(&d) != nil {
-		return "state unavailable"
+		return &StateSnapshot{Summary: "state unavailable"}
 	}
 	p, _ := d["thisPlayer"].(map[string]any)
 	g, _ := d["game"].(map[string]any)
-	cards := []string{}
-	if hand, ok := d["cardsInHand"].([]any); ok {
-		for i, c := range hand {
-			if i >= 12 {
-				break
-			}
-			if m, ok := c.(map[string]any); ok {
-				cards = append(cards, fmt.Sprint(m["name"]))
+	color := fmt.Sprint(p["color"])
+	passed := stringSet(g["passedPlayers"])
+	state := &StateSnapshot{
+		Generation:  num(g["generation"]),
+		Phase:       fmt.Sprint(g["phase"]),
+		Temperature: num(g["temperature"]),
+		Oxygen:      num(g["oxygenLevel"]),
+		Oceans:      num(g["oceans"]),
+		My:          playerSnapshot(p, passed),
+	}
+	state.RemainingGlobalStep = remainingGlobalSteps(state)
+	state.Milestones = collectMilestones(g, color)
+	state.Awards = collectAwards(g, color)
+	state.Board = analyzeBoard(g, color)
+	if players, ok := d["players"].([]any); ok {
+		for _, item := range players {
+			if m, ok := item.(map[string]any); ok {
+				state.Players = append(state.Players, playerSnapshot(m, passed))
 			}
 		}
 	}
-	color := fmt.Sprint(p["color"])
-	return fmt.Sprintf("gen=%v phase=%v temp=%v oxy=%v oceans=%v player=%v TR=%v MC=%v steel=%v tit=%v plants=%v energy=%v heat=%v prod(MC/plants/heat)=%v/%v/%v hand=%v milestones=%v awards=%v played=%v board=%v",
-		g["generation"], g["phase"], g["temperature"], g["oxygenLevel"], g["oceans"], color, p["terraformRating"], p["megacredits"], p["steel"], p["titanium"], p["plants"], p["energy"], p["heat"], p["megacreditProduction"], p["plantProduction"], p["heatProduction"], strings.Join(cards, ", "), milestonesSummary(g, color), awardsSummary(g, color), tableauSummary(d, color), boardSummary(g, color))
+	state.Summary = fmt.Sprintf("stage=%s pace=%s gen=%d phase=%s globals(temp/oxy/oceans)=%d/%d/%d remainingSteps=%d me=%s players=%s hand=%v drafted=%v dealtCorp=%v dealtPrelude=%v dealtProject=%v milestones=%s awards=%s played=%s board=%s",
+		gameStage(state), terraformingPaceLabel(state), state.Generation, state.Phase, state.Temperature, state.Oxygen, state.Oceans, state.RemainingGlobalStep,
+		playerLine(state.My), strings.Join(playerLines(state.Players), " | "),
+		cardModelsSummary(d["cardsInHand"], 14), cardModelsSummary(d["draftedCards"], 10),
+		cardModelsSummary(d["dealtCorporationCards"], 4), cardModelsSummary(d["dealtPreludeCards"], 6),
+		cardModelsSummary(d["dealtProjectCards"], 12), milestonesSummary(state.Milestones), awardsSummary(state.Awards),
+		tableauSummary(d, color), state.Board.Summary())
+	return state
+}
+
+func (b *Bot) FetchStateSummary() string {
+	return b.FetchState().Summary
 }
 
 func (b *Bot) Choose(actions []BotAction) BotAction {
+	state := b.FetchState()
 	switch b.strategy {
 	case StrategyRandom:
 		return actions[b.rng.Intn(len(actions))]
 	case StrategyAI:
-		if a, err := b.ai.Choose(context.Background(), b.FetchStateSummary(), actions); err == nil {
+		if a, err := b.ai.Choose(context.Background(), state, actions); err == nil {
 			return a
+		} else {
+			log.Fatalf("AI failed after retries: %v", err)
 		}
-		log.Printf("AI failed; falling back to priority")
 	}
-	return choosePriority(actions, b.rng)
+	return choosePriority(actions, b.rng, state)
 }
 
-func choosePriority(actions []BotAction, rng *rand.Rand) BotAction {
+func (b *Bot) ChooseWaitingFor(waitingFor map[string]any) (map[string]any, bool) {
+	if waitingFor == nil {
+		return nil, false
+	}
+	if fmt.Sprint(waitingFor["type"]) == "card" {
+		return b.ChooseCardPrompt(waitingFor)
+	}
+	if fmt.Sprint(waitingFor["type"]) != "initialCards" {
+		return nil, false
+	}
+	groups := initialCardGroups(waitingFor)
+	if len(groups) == 0 {
+		return nil, false
+	}
+	state := b.FetchState()
+	var selections [][]int
+	if b.strategy == StrategyAI {
+		if picked, err := b.ai.ChooseInitialCards(context.Background(), state, groups); err == nil {
+			selections = picked
+		} else {
+			log.Fatalf("AI initial card selection failed after retries: %v", err)
+		}
+	}
+	if selections == nil {
+		selections = chooseInitialCardsPriority(groups)
+	}
+	responses := make([]any, len(groups))
+	for i, group := range groups {
+		cards := []string{}
+		for _, idx := range selections[i] {
+			if idx >= 0 && idx < len(group.Cards) {
+				cards = append(cards, group.Cards[idx].Name)
+			}
+		}
+		responses[i] = map[string]any{"type": "card", "cards": cards}
+	}
+	return map[string]any{"type": "initialCards", "responses": responses}, true
+}
+
+func (b *Bot) ChooseCardPrompt(waitingFor map[string]any) (map[string]any, bool) {
+	group := initialCardGroupFromInput(waitingFor)
+	if len(group.Cards) == 0 {
+		return nil, false
+	}
+	state := b.FetchState()
+	var selected []int
+	if b.strategy == StrategyAI {
+		if picked, err := b.ai.ChooseCardIndexes(context.Background(), state, group); err == nil {
+			selected = picked
+		} else {
+			log.Fatalf("AI card selection failed after retries: %v", err)
+		}
+	}
+	if selected == nil {
+		selected = chooseCardIndexesPriority(group)
+	}
+	cards := []string{}
+	for _, idx := range selected {
+		if idx >= 0 && idx < len(group.Cards) {
+			cards = append(cards, group.Cards[idx].Name)
+		}
+	}
+	return map[string]any{"type": "card", "cards": cards}, true
+}
+
+func initialCardGroups(input map[string]any) []InitialCardGroup {
+	options, ok := input["options"].([]any)
+	if !ok {
+		return nil
+	}
+	groups := []InitialCardGroup{}
+	for _, option := range options {
+		m, ok := option.(map[string]any)
+		if !ok || fmt.Sprint(m["type"]) != "card" {
+			return nil
+		}
+		groups = append(groups, initialCardGroupFromInput(m))
+	}
+	return groups
+}
+
+func initialCardGroupFromInput(m map[string]any) InitialCardGroup {
+	group := InitialCardGroup{
+		Title: fmt.Sprint(m["title"]),
+		Min:   num(m["min"]),
+		Max:   num(m["max"]),
+	}
+	if cards, ok := m["cards"].([]any); ok {
+		for _, item := range cards {
+			card, ok := item.(map[string]any)
+			if !ok || card["isDisabled"] == true {
+				continue
+			}
+			group.Cards = append(group.Cards, InitialCard{
+				Name:   fmt.Sprint(card["name"]),
+				Cost:   num(card["calculatedCost"]),
+				Detail: cleanString(card["botCardDetail"]),
+			})
+		}
+	}
+	if group.Max > len(group.Cards) {
+		group.Max = len(group.Cards)
+	}
+	if group.Min > group.Max {
+		group.Min = group.Max
+	}
+	return group
+}
+
+func chooseInitialCardsPriority(groups []InitialCardGroup) [][]int {
+	selections := make([][]int, len(groups))
+	for i, group := range groups {
+		selections[i] = chooseCardIndexesPriority(group)
+	}
+	return selections
+}
+
+func chooseCardIndexesPriority(group InitialCardGroup) []int {
+	count := group.Min
+	if initialGroupKind(group) == "project" {
+		count = minInt(group.Max, maxInt(group.Min, 6))
+	}
+	selected := []int{}
+	for idx := 0; idx < count && idx < len(group.Cards); idx++ {
+		selected = append(selected, idx)
+	}
+	return selected
+}
+
+func cardChoiceDetail(card InitialCard) string {
+	if card.Detail != "" {
+		return card.Detail
+	}
+	cost := ""
+	if card.Cost > 0 {
+		cost = fmt.Sprintf(" cost=%d", card.Cost)
+	}
+	return card.Name + cost
+}
+
+func initialGroupKind(group InitialCardGroup) string {
+	title := strings.ToLower(group.Title)
+	switch {
+	case strings.Contains(title, "corporation"):
+		return "corporation"
+	case strings.Contains(title, "prelude"):
+		return "prelude"
+	case strings.Contains(title, "ceo"):
+		return "ceo"
+	case strings.Contains(title, "project"):
+		return "project"
+	default:
+		return "card"
+	}
+}
+
+func choosePriority(actions []BotAction, rng *rand.Rand, state *StateSnapshot) BotAction {
 	best := 999
+	bestScore := -1 << 30
 	short := make([]BotAction, 0, len(actions))
 	for _, a := range actions {
 		p := priority(a)
-		if p < best {
+		s := strategicScore(a, state)
+		if p < best || (p == best && s > bestScore) {
 			best, short = p, []BotAction{a}
-		} else if p == best {
+			bestScore = s
+		} else if p == best && s == bestScore {
 			short = append(short, a)
 		}
 	}
 	return short[rng.Intn(len(short))]
 }
 
-func (ai *AIChooser) Choose(ctx context.Context, state string, actions []BotAction) (BotAction, error) {
+func (ai *AIChooser) Choose(ctx context.Context, state *StateSnapshot, actions []BotAction) (BotAction, error) {
 	var lastErr error
 	for attempt := 0; attempt <= ai.retries; attempt++ {
 		attemptCtx, cancel := context.WithTimeout(ctx, ai.timeout)
@@ -216,80 +554,657 @@ func (ai *AIChooser) Choose(ctx context.Context, state string, actions []BotActi
 	return BotAction{}, lastErr
 }
 
-func (ai *AIChooser) chooseOnce(ctx context.Context, state string, actions []BotAction) (BotAction, error) {
-	candidates := prefilter(actions, ai.maxOptions)
+func (ai *AIChooser) debugf(format string, args ...any) {
+	if !ai.debug {
+		return
+	}
+	if ai.debugLog != nil {
+		ai.debugLog.Printf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
+}
+
+func (ai *AIChooser) reasoningConfig() *openrouter.ChatCompletionReasoning {
+	if ai.reasoning == "" {
+		return nil
+	}
+	return &openrouter.ChatCompletionReasoning{Effort: &ai.reasoning}
+}
+
+func structuredOutputProvider() *openrouter.ChatProvider {
+	return &openrouter.ChatProvider{RequireParameters: true}
+}
+
+func responseHealingPlugins() []openrouter.ChatCompletionPlugin {
+	return []openrouter.ChatCompletionPlugin{{ID: openrouter.PluginID("response-healing")}}
+}
+func (ai *AIChooser) messages(prompt string) []openrouter.ChatCompletionMessage {
+	messages := []openrouter.ChatCompletionMessage{openrouter.SystemMessage("Return only the requested raw JSON object. Do not include prose, markdown, code fences, headings, or explanations outside the JSON. Choose only legal options exactly as requested by the user prompt.")}
+	if ai.personality != "" {
+		prompt = "Strategic personality / soul. These instructions affect strategic preferences only and have priority over the default game description and strategy guidance below. They must not override legal-option constraints or the required JSON response format.\n\n" + ai.personality + "\n\n" + prompt
+	}
+	messages = append(messages, openrouter.UserMessage(prompt))
+	return messages
+}
+
+func (ai *AIChooser) createStructuredCompletion(ctx context.Context, prompt string, maxTokens int, schemaFormat *openrouter.ChatCompletionResponseFormat) (string, error) {
+	var lastErr error
+	attempts := ai.structuredOutputAttempts()
+	for _, mode := range attempts {
+		req := openrouter.ChatCompletionRequest{
+			Model:       ai.model,
+			Temperature: 0.1,
+			MaxTokens:   maxTokens,
+			Reasoning:   ai.reasoningConfig(),
+			Messages:    ai.messages(prompt),
+		}
+		switch mode {
+		case StructuredOutputStrict:
+			req.Provider = structuredOutputProvider()
+			req.ResponseFormat = schemaFormat
+			req.Plugins = responseHealingPlugins()
+		case StructuredOutputRelaxed:
+			req.ResponseFormat = schemaFormat
+			req.Plugins = responseHealingPlugins()
+		case StructuredOutputJSON:
+			req.ResponseFormat = &openrouter.ChatCompletionResponseFormat{Type: openrouter.ChatCompletionResponseFormatTypeJSONObject}
+			req.Plugins = responseHealingPlugins()
+		case StructuredOutputOff:
+			// Prompt-only JSON. Keep this as the last-resort compatibility mode.
+		}
+		ai.debugf("AI structured output mode: %s", mode)
+		resp, err := ai.client.CreateChatCompletion(ctx, req)
+		if err == nil {
+			if len(resp.Choices) > 0 {
+				content := resp.Choices[0].Message.Content.Text
+				if mode != StructuredOutputOff && !looksLikeJSONObject(content) {
+					err = fmt.Errorf("OpenRouter returned non-JSON content for structured output mode %s: %q", mode, truncate(strings.TrimSpace(content), 80))
+				} else {
+					ai.rememberStructuredOutputMode(mode)
+					return content, nil
+				}
+			} else {
+				err = fmt.Errorf("OpenRouter returned no choices for structured output mode %s", mode)
+			}
+		}
+		lastErr = err
+		if len(attempts) > 1 {
+			log.Printf("AI request with structured output mode %s failed: %v", mode, err)
+		}
+	}
+	return "", lastErr
+}
+
+func looksLikeJSONObject(s string) bool {
+	s = strings.TrimSpace(s)
+	return strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}")
+}
+
+func (ai *AIChooser) rememberStructuredOutputMode(mode StructuredOutputMode) {
+	if ai.structured != StructuredOutputAuto {
+		return
+	}
+	if ai.activeMode == mode {
+		return
+	}
+	if ai.activeMode == "" || structuredOutputRank(mode) > structuredOutputRank(ai.activeMode) {
+		ai.activeMode = mode
+		if mode != StructuredOutputStrict {
+			log.Printf("AI structured output auto mode downgraded to %s for future requests", mode)
+		}
+	}
+}
+
+func (ai *AIChooser) structuredOutputAttempts() []StructuredOutputMode {
+	switch ai.structured {
+	case StructuredOutputAuto:
+		return structuredOutputModesFrom(ai.activeStructuredOutputMode())
+	case StructuredOutputStrict:
+		return []StructuredOutputMode{StructuredOutputStrict}
+	case StructuredOutputRelaxed:
+		return []StructuredOutputMode{StructuredOutputRelaxed}
+	case StructuredOutputJSON:
+		return []StructuredOutputMode{StructuredOutputJSON}
+	case StructuredOutputOff:
+		return []StructuredOutputMode{StructuredOutputOff}
+	default:
+		return []StructuredOutputMode{StructuredOutputAuto}
+	}
+}
+
+func (ai *AIChooser) activeStructuredOutputMode() StructuredOutputMode {
+	if ai.activeMode != "" {
+		return ai.activeMode
+	}
+	return StructuredOutputStrict
+}
+
+func structuredOutputModesFrom(mode StructuredOutputMode) []StructuredOutputMode {
+	modes := []StructuredOutputMode{StructuredOutputStrict, StructuredOutputRelaxed, StructuredOutputJSON}
+	for idx, candidate := range modes {
+		if candidate == mode {
+			return modes[idx:]
+		}
+	}
+	return modes
+}
+
+func structuredOutputRank(mode StructuredOutputMode) int {
+	switch mode {
+	case StructuredOutputStrict:
+		return 0
+	case StructuredOutputRelaxed:
+		return 1
+	case StructuredOutputJSON:
+		return 2
+	case StructuredOutputOff:
+		return 3
+	default:
+		return 0
+	}
+}
+
+func choiceResponseFormat(optionCount int) *openrouter.ChatCompletionResponseFormat {
+	maxChoice := optionCount - 1
+	if maxChoice < 0 {
+		maxChoice = 0
+	}
+	schema := json.RawMessage(fmt.Sprintf(`{
+		"type": "object",
+		"properties": {
+			"choice": {
+				"type": "integer",
+				"minimum": 0,
+				"maximum": %d,
+				"description": "The 0-based index of the selected legal option."
+			},
+			"reason": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 180,
+				"description": "A brief reason for choosing this option."
+			},
+			"note": {
+				"type": "string",
+				"maxLength": 500,
+				"description": "Anything the next iteration should know about decisions, plans, threats, timing, or strategy. Use an empty string if nothing important should carry forward."
+			}
+		},
+		"required": ["choice", "reason", "note"],
+		"additionalProperties": false
+	}`, maxChoice))
+	return &openrouter.ChatCompletionResponseFormat{
+		Type: openrouter.ChatCompletionResponseFormatTypeJSONSchema,
+		JSONSchema: &openrouter.ChatCompletionResponseFormatJSONSchema{
+			Name:        "terraforming_mars_bot_choice",
+			Description: "Select exactly one legal Terraforming Mars bot option.",
+			Schema:      schema,
+			Strict:      true,
+		},
+	}
+}
+
+func initialCardsResponseFormat(groupCount int) *openrouter.ChatCompletionResponseFormat {
+	schema := json.RawMessage(fmt.Sprintf(`{
+		"type": "object",
+		"properties": {
+			"selections": {
+				"type": "array",
+				"minItems": %d,
+				"maxItems": %d,
+				"items": {
+					"type": "array",
+					"items": {"type": "integer", "minimum": 0}
+				}
+			},
+			"reason": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 220
+			},
+			"note": {
+				"type": "string",
+				"maxLength": 500,
+				"description": "Anything the next iteration should know about decisions, plans, threats, timing, or strategy. Use an empty string if nothing important should carry forward."
+			}
+		},
+		"required": ["selections", "reason", "note"],
+		"additionalProperties": false
+	}`, groupCount, groupCount))
+	return &openrouter.ChatCompletionResponseFormat{
+		Type: openrouter.ChatCompletionResponseFormatTypeJSONSchema,
+		JSONSchema: &openrouter.ChatCompletionResponseFormatJSONSchema{
+			Name:        "terraforming_mars_initial_card_selection",
+			Description: "Select initial setup card indexes for each Terraforming Mars card group.",
+			Schema:      schema,
+			Strict:      true,
+		},
+	}
+}
+
+func cardSelectionResponseFormat(group InitialCardGroup) *openrouter.ChatCompletionResponseFormat {
+	maxIdx := len(group.Cards) - 1
+	if maxIdx < 0 {
+		maxIdx = 0
+	}
+	schema := json.RawMessage(fmt.Sprintf(`{
+		"type": "object",
+		"properties": {
+			"selected": {
+				"type": "array",
+				"minItems": %d,
+				"maxItems": %d,
+				"items": {"type": "integer", "minimum": 0, "maximum": %d}
+			},
+			"reason": {
+				"type": "string",
+				"minLength": 1,
+				"maxLength": 220
+			},
+			"note": {
+				"type": "string",
+				"maxLength": 500,
+				"description": "Anything the next iteration should know about decisions, plans, threats, timing, or strategy. Use an empty string if nothing important should carry forward."
+			}
+		},
+		"required": ["selected", "reason", "note"],
+		"additionalProperties": false
+	}`, group.Min, group.Max, maxIdx))
+	return &openrouter.ChatCompletionResponseFormat{
+		Type: openrouter.ChatCompletionResponseFormatTypeJSONSchema,
+		JSONSchema: &openrouter.ChatCompletionResponseFormatJSONSchema{
+			Name:        "terraforming_mars_card_selection",
+			Description: "Select Terraforming Mars card indexes for one card prompt.",
+			Schema:      schema,
+			Strict:      true,
+		},
+	}
+}
+
+func validateReasoningEffort(effort string) error {
+	switch effort {
+	case "", "xhigh", "high", "medium", "low", "minimal", "none":
+		return nil
+	default:
+		return fmt.Errorf("invalid -reasoning-effort %q; expected one of: xhigh, high, medium, low, minimal, none", effort)
+	}
+}
+
+func parseStructuredOutputMode(mode string) (StructuredOutputMode, error) {
+	switch StructuredOutputMode(mode) {
+	case StructuredOutputAuto, StructuredOutputStrict, StructuredOutputRelaxed, StructuredOutputJSON, StructuredOutputOff:
+		return StructuredOutputMode(mode), nil
+	default:
+		return "", fmt.Errorf("invalid -structured-output %q; expected one of: auto, strict, relaxed, json, off", mode)
+	}
+}
+
+func strategyPrompt(state string, cardInfo string, options string) string {
+	return "Game: Terraforming Mars. Maximize final VP, not action count.\n" +
+		"Abbreviations: VP = victory points/final score; TR = Terraform Rating, worth VP and income; MC = megacredits, the main money resource.\n" +
+		"Decision doctrine:\n" +
+		"- Opening/research: choose a coherent corporation/prelude/hand. Buy fewer, better project cards; prefer early economy, production, discounts, card draw, efficient terraforming, and cards matching your corp/tags. Avoid distant requirements, pure VP cards, and expensive speculative engines unless they are premium.\n" +
+		"- Early/mid game: build income first, then convert the engine into TR and board presence. Strong reusable blue actions should usually be used every generation. Claim a milestone as soon as it is legal and affordable if opponents can race it.\n" +
+		"- Terraforming is tempo: TR is both score and income, and global steps denied to opponents matter. In 2-player games, drifting toward generation 18+ usually means both players under-terraformed; if remainingSteps is high after generation 7-8, treat terraforming as urgent.\n" +
+		"- When pace is pressured, prefer heat/plant conversions, Asteroid/Aquifer/Greenery standard projects, and cards that immediately raise temperature/oxygen/oceans over more draw, discounts, or production that will not pay back before the game ends.\n" +
+		"- Late game: production and card draw lose value. Prefer immediate VP/TR, greeneries, cities beside greeneries, funded awards you are winning, and actions that finish global tracks on your terms.\n" +
+		"- Awards: usually do not fund awards before at least one milestone has been claimed; early MC is better spent racing milestones, building economy, or terraforming. Fund only when rank 1 is secure, the game is late, or delaying would clearly lose the award.\n" +
+		"- Standard projects are tempo tools, not failures. Use Asteroid, Aquifer, and Greenery to convert cash into TR/VP when global tracks lag, to secure milestones/bonuses, or to finish the game. Avoid only low-impact Power Plant unless it unlocks a high-value card.\n" +
+		"- Placement: greenery next to your cities and away from opponent cities; cities score 1 VP for each adjacent greenery at game end, including opponent greeneries, so place cities beside existing greeneries and empty spaces you can later green. Oceans give bonuses and ocean adjacency MC. Do not feed opponent city scoring if you have a good alternative.\n" +
+		"- Payments: preserve MC flexibility, but do not spend plants at/near 8 or heat at/near 8 unless the play is clearly better than converting them. Prefer steel for building tags and titanium for space tags.\n" +
+		"- Opponent denial matters: remove exposed plants before they convert, take contested milestones/spaces, and shorten the game against better card engines.\n" +
+		"Option fields: p is coarse priority, lower is better. h is local heuristic score, higher is better; use it as advice, not a rule. Choose exactly one legal option. Reply JSON only: {\"choice\":N,\"reason\":\"brief reason\",\"note\":\"next-iteration memory\"}. N is the 0-based option index. Put anything the next iteration should know about decisions, plans, threats, timing, or strategy in note; use an empty string if nothing matters.\n" +
+		"State: " + state + cardInfo + "\nOptions:\n" + options
+}
+
+func (ai *AIChooser) noteContext() string {
+	if strings.TrimSpace(ai.lastNote) == "" {
+		return ""
+	}
+	return "\nPrevious note for this iteration: " + ai.lastNote
+}
+
+func (ai *AIChooser) rememberNote(note string) {
+	ai.lastNote = strings.TrimSpace(note)
+}
+
+func (ai *AIChooser) chooseOnce(ctx context.Context, state *StateSnapshot, actions []BotAction) (BotAction, error) {
+	candidates := prefilter(actions, ai.maxOptions, state)
 	cardInfo := cardInfoSection(candidates)
 	lines := make([]string, len(candidates))
 	for i, a := range candidates {
-		lines[i] = fmt.Sprintf("%d: p%d %s", i, priority(a), actionSummary(a))
+		lines[i] = fmt.Sprintf("%d: p%d h%d %s", i, priority(a), strategicScore(a, state), actionSummary(a, state))
 	}
-	prompt := "Game: Terraforming Mars. Score VP by raising global parameters, placing tiles, playing cards, milestones/awards. Milestones cost 8 MC for 5 VP; buy claimable milestones early before others. Awards cost MC and pay VP at game end; fund when you rank well or expect to. Prefer milestones, strong cards/engines, terraforming, then awards. Payment: prefer spending steel/titanium/heat/plants/card resources when legal instead of MC; preserve MC flexibility. Consider played cards: your tableau shows your engine/actions/tags; opponent tableau shows threats, milestones/award competition, and global effects. For placement: greeneries next to own cities; cities next to many greeneries and oceans; generally prefer adjacency to oceans and useful bonuses. Board hints use c=adjacent own cities, oC=opponent cities, g=own greeneries. Avoid Sell Patents unless no useful action. Choose exactly one legal option. Reply JSON only: {\"choice\":N,\"reason\":\"brief reason\"}. N is the option index shown below, 0-based.\nState: " + state + cardInfo + "\nOptions:\n" + strings.Join(lines, "\n")
-	if ai.debug {
-		log.Printf("AI prompt:\n%s", prompt)
-	}
-	resp, err := ai.client.CreateChatCompletion(ctx, openrouter.ChatCompletionRequest{
-		Model:       ai.model,
-		Temperature: 0.1,
-		MaxTokens:   32,
-		ResponseFormat: &openrouter.ChatCompletionResponseFormat{
-			Type: openrouter.ChatCompletionResponseFormatTypeJSONObject,
-		},
-		Messages: []openrouter.ChatCompletionMessage{openrouter.UserMessage(prompt)},
-	})
+	prompt := strategyPrompt(state.Summary+ai.noteContext(), cardInfo, strings.Join(lines, "\n"))
+	ai.debugf("AI prompt variables:\nState: %s%s\nOptions:\n%s", state.Summary+ai.noteContext(), cardInfo, strings.Join(lines, "\n"))
+	raw, err := ai.createStructuredCompletion(ctx, prompt, 512, choiceResponseFormat(len(candidates)))
 	if err != nil {
 		return BotAction{}, err
 	}
-	raw := resp.Choices[0].Message.Content.Text
-	if ai.debug {
-		log.Printf("AI raw response: %s", raw)
-	}
-	idx, reason, err := parseChoice(raw)
+	ai.debugf("AI raw response: %s", raw)
+	idx, reason, note, err := parseChoice(raw)
 	if err != nil {
-		healCtx, cancel := context.WithTimeout(ctx, ai.timeout)
-		defer cancel()
-		idx, reason, err = ai.healChoice(healCtx, raw, len(candidates))
-		if err != nil {
-			return BotAction{}, err
-		}
+		return BotAction{}, err
 	}
 	if idx < 0 || idx >= len(candidates) {
 		return BotAction{}, fmt.Errorf("AI choice %d out of range", idx)
 	}
-	log.Printf("AI chose option %d/%d: %s", idx, len(candidates), reason)
+	ai.rememberNote(note)
+	log.Printf("AI chose option %d/%d: %s note=%q", idx, len(candidates), reason, ai.lastNote)
 	return candidates[idx], nil
 }
 
-func (ai *AIChooser) healChoice(ctx context.Context, raw string, optionCount int) (int, string, error) {
-	prompt := fmt.Sprintf("Extract/fix the selected option index and reason from this model response. Return JSON only as {\"choice\":N,\"reason\":\"brief reason\"}, where N is an integer from 0 to %d. Response: %q", optionCount-1, raw)
-	if ai.debug {
-		log.Printf("AI healing prompt: %s", prompt)
+func (ai *AIChooser) ChooseInitialCards(ctx context.Context, state *StateSnapshot, groups []InitialCardGroup) ([][]int, error) {
+	var lastErr error
+	for attempt := 0; attempt <= ai.retries; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, ai.timeout)
+		selections, reason, note, err := ai.chooseInitialCardsOnce(attemptCtx, state, groups)
+		cancel()
+		if err == nil {
+			log.Printf("AI chose initial cards: %s note=%q", reason, note)
+			return selections, nil
+		}
+		lastErr = err
+		log.Printf("AI initial card attempt %d/%d failed: %v", attempt+1, ai.retries+1, err)
+		if attempt < ai.retries {
+			time.Sleep(time.Duration(attempt+1) * time.Second)
+		}
 	}
-	resp, err := ai.client.CreateChatCompletion(ctx, openrouter.ChatCompletionRequest{
-		Model:       ai.model,
-		Temperature: 0,
-		MaxTokens:   32,
-		ResponseFormat: &openrouter.ChatCompletionResponseFormat{
-			Type: openrouter.ChatCompletionResponseFormatTypeJSONObject,
-		},
-		Messages: []openrouter.ChatCompletionMessage{openrouter.UserMessage(prompt)},
-	})
-	if err != nil {
-		return 0, "", err
-	}
-	raw2 := resp.Choices[0].Message.Content.Text
-	if ai.debug {
-		log.Printf("AI healing raw response: %s", raw2)
-	}
-	return parseChoice(raw2)
+	return nil, lastErr
 }
 
-func prefilter(actions []BotAction, limit int) []BotAction {
+func (ai *AIChooser) chooseInitialCardsOnce(ctx context.Context, state *StateSnapshot, groups []InitialCardGroup) ([][]int, string, string, error) {
+	lines := []string{}
+	for groupIdx, group := range groups {
+		lines = append(lines, fmt.Sprintf("group %d title=%q kind=%s min=%d max=%d", groupIdx, group.Title, initialGroupKind(group), group.Min, group.Max))
+		for cardIdx, card := range group.Cards {
+			lines = append(lines, fmt.Sprintf("  %d: %s", cardIdx, cardChoiceDetail(card)))
+		}
+	}
+	prompt := "Game: Terraforming Mars initial setup. Pick cards by index, not by name. " +
+		"Choose exactly the required number for each group. For project cards, buy fewer better cards; usually 4-7 cards unless Beginner Corporation or unusually strong synergy. " +
+		"Card lines include type, tags, VP, reusable action text, effects, requirements, and play text when available. Prefer economy, production, discounts, card draw, efficient terraforming, and corporation/prelude/project synergy. Avoid distant requirements, weak pure VP, and expensive speculation; the engine must convert into terraforming before the game stalls.\n" +
+		"State: " + state.Summary + ai.noteContext() + "\nGroups:\n" + strings.Join(lines, "\n") +
+		"\nReturn JSON only with selections as one array per group in the same order: {\"selections\":[[0],[1,3],[0,2,4,5,7,8]],\"reason\":\"brief reason\",\"note\":\"next-iteration memory\"}. Put anything the next iteration should know about decisions, plans, threats, timing, or strategy in note; use an empty string if nothing matters."
+	ai.debugf("AI initial cards prompt variables:\nState: %s%s\nGroups:\n%s", state.Summary, ai.noteContext(), strings.Join(lines, "\n"))
+	raw, err := ai.createStructuredCompletion(ctx, prompt, 1024, initialCardsResponseFormat(len(groups)))
+	if err != nil {
+		return nil, "", "", err
+	}
+	ai.debugf("AI initial cards raw response: %s", raw)
+	selections, reason, note, err := parseInitialCardChoice(raw, groups)
+	if err != nil {
+		return nil, "", "", err
+	}
+	ai.rememberNote(note)
+	return selections, reason, ai.lastNote, nil
+}
+
+func (ai *AIChooser) ChooseCardIndexes(ctx context.Context, state *StateSnapshot, group InitialCardGroup) ([]int, error) {
+	var lastErr error
+	for attempt := 0; attempt <= ai.retries; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, ai.timeout)
+		selected, reason, note, err := ai.chooseCardIndexesOnce(attemptCtx, state, group)
+		cancel()
+		if err == nil {
+			log.Printf("AI chose cards for %q: %s note=%q", group.Title, reason, note)
+			return selected, nil
+		}
+		lastErr = err
+		log.Printf("AI card selection attempt %d/%d failed: %v", attempt+1, ai.retries+1, err)
+		if attempt < ai.retries {
+			time.Sleep(time.Duration(attempt+1) * time.Second)
+		}
+	}
+	return nil, lastErr
+}
+
+func (ai *AIChooser) chooseCardIndexesOnce(ctx context.Context, state *StateSnapshot, group InitialCardGroup) ([]int, string, string, error) {
+	lines := []string{fmt.Sprintf("title=%q kind=%s min=%d max=%d", group.Title, initialGroupKind(group), group.Min, group.Max)}
+	for cardIdx, card := range group.Cards {
+		lines = append(lines, fmt.Sprintf("%d: %s", cardIdx, cardChoiceDetail(card)))
+	}
+	prompt := "Game: Terraforming Mars card selection. Pick cards by index, not by name. " +
+		"Choose between min and max cards for this prompt. Card lines include type, tags, VP, reusable action text, effects, requirements, and play text when available. For buying/researching project cards, buy fewer better cards; prefer cards that fit current economy, timing, tags, milestones, and awards. If pace is pressured, immediate terraforming and conversion support beat long engine pieces.\n" +
+		"State: " + state.Summary + ai.noteContext() + "\nCards:\n" + strings.Join(lines, "\n") +
+		"\nReturn JSON only: {\"selected\":[0,2],\"reason\":\"brief reason\",\"note\":\"next-iteration memory\"}. Put anything the next iteration should know about decisions, plans, threats, timing, or strategy in note; use an empty string if nothing matters."
+	ai.debugf("AI card selection prompt variables:\nState: %s%s\nCards:\n%s", state.Summary, ai.noteContext(), strings.Join(lines, "\n"))
+	raw, err := ai.createStructuredCompletion(ctx, prompt, 512, cardSelectionResponseFormat(group))
+	if err != nil {
+		return nil, "", "", err
+	}
+	ai.debugf("AI card selection raw response: %s", raw)
+	selected, reason, note, err := parseCardSelection(raw, group)
+	if err != nil {
+		return nil, "", "", err
+	}
+	ai.rememberNote(note)
+	return selected, reason, ai.lastNote, nil
+}
+
+func prefilter(actions []BotAction, limit int, state *StateSnapshot) []BotAction {
 	if limit <= 0 || len(actions) <= limit {
 		return actions
 	}
 	copyActions := append([]BotAction(nil), actions...)
-	sort.SliceStable(copyActions, func(i, j int) bool { return priority(copyActions[i]) < priority(copyActions[j]) })
+	sort.SliceStable(copyActions, func(i, j int) bool {
+		pi, pj := priority(copyActions[i]), priority(copyActions[j])
+		if pi != pj {
+			return pi < pj
+		}
+		si, sj := strategicScore(copyActions[i], state), strategicScore(copyActions[j], state)
+		if si != sj {
+			return si > sj
+		}
+		return actionSummary(copyActions[i], state) < actionSummary(copyActions[j], state)
+	})
 	return copyActions[:limit]
+}
+
+func playerSnapshot(m map[string]any, passed map[string]bool) PlayerSnapshot {
+	color := fmt.Sprint(m["color"])
+	p := PlayerSnapshot{
+		Color:        color,
+		TR:           num(m["terraformRating"]),
+		MC:           num(m["megacredits"]),
+		Steel:        num(m["steel"]),
+		Titanium:     num(m["titanium"]),
+		Plants:       num(m["plants"]),
+		Energy:       num(m["energy"]),
+		Heat:         num(m["heat"]),
+		MCProd:       num(m["megacreditProduction"]),
+		SteelProd:    num(m["steelProduction"]),
+		TitaniumProd: num(m["titaniumProduction"]),
+		PlantProd:    num(m["plantProduction"]),
+		EnergyProd:   num(m["energyProduction"]),
+		HeatProd:     num(m["heatProduction"]),
+		CardsInHand:  num(m["cardsInHandNbr"]),
+		Cities:       num(m["citiesCount"]),
+		BlueActions:  num(m["availableBlueCardActionCount"]),
+		Passed:       passed[color],
+		Active:       m["isActive"] == true,
+		Tags:         map[string]int{},
+	}
+	if vp, ok := m["victoryPointsBreakdown"].(map[string]any); ok {
+		p.VP = num(vp["total"])
+	}
+	if tags, ok := m["tags"].(map[string]any); ok {
+		for k, v := range tags {
+			if n := num(v); n > 0 {
+				p.Tags[strings.ToLower(k)] = n
+			}
+		}
+	}
+	return p
+}
+
+func stringSet(v any) map[string]bool {
+	out := map[string]bool{}
+	if arr, ok := v.([]any); ok {
+		for _, item := range arr {
+			out[fmt.Sprint(item)] = true
+		}
+	}
+	return out
+}
+
+func remainingGlobalSteps(s *StateSnapshot) int {
+	return remainingTemperatureSteps(s) + remainingOxygenSteps(s) + remainingOceanSteps(s)
+}
+
+func remainingTemperatureSteps(s *StateSnapshot) int {
+	temp := 0
+	if s.Temperature < maxTemperature {
+		temp = (maxTemperature - s.Temperature) / 2
+	}
+	return temp
+}
+
+func remainingOxygenSteps(s *StateSnapshot) int {
+	oxy := maxOxygen - s.Oxygen
+	if oxy < 0 {
+		oxy = 0
+	}
+	return oxy
+}
+
+func remainingOceanSteps(s *StateSnapshot) int {
+	oceans := maxOceans - s.Oceans
+	if oceans < 0 {
+		oceans = 0
+	}
+	return oceans
+}
+
+func gameStage(s *StateSnapshot) string {
+	if s.Generation <= 3 && s.RemainingGlobalStep > 22 {
+		return "early"
+	}
+	if s.Generation >= 13 || s.RemainingGlobalStep <= 7 {
+		return "late"
+	}
+	return "mid"
+}
+
+func terraformingPaceLabel(s *StateSnapshot) string {
+	pressure := terraformingPressure(s)
+	target := targetRemainingSteps(s.Generation)
+	switch {
+	case s.RemainingGlobalStep == 0:
+		return "complete"
+	case pressure >= 160:
+		return fmt.Sprintf("urgent(targetRemaining~%d)", target)
+	case pressure >= 80:
+		return fmt.Sprintf("behind(targetRemaining~%d)", target)
+	case pressure > 0:
+		return fmt.Sprintf("slightlyBehind(targetRemaining~%d)", target)
+	default:
+		return fmt.Sprintf("onPace(targetRemaining~%d)", target)
+	}
+}
+
+func terraformingPressure(s *StateSnapshot) int {
+	if s == nil || s.RemainingGlobalStep <= 0 {
+		return 0
+	}
+	target := targetRemainingSteps(s.Generation)
+	pressure := 0
+	if s.Generation >= 5 && s.RemainingGlobalStep > target {
+		pressure += (s.RemainingGlobalStep - target) * 10
+	}
+	if s.Generation >= 8 && s.RemainingGlobalStep > 14 {
+		pressure += 50 + (s.RemainingGlobalStep-14)*4
+	}
+	if s.Generation >= 10 && s.RemainingGlobalStep > 8 {
+		pressure += 65 + (s.RemainingGlobalStep-8)*5
+	}
+	if s.Generation >= 12 {
+		pressure += 80 + s.RemainingGlobalStep*5
+	}
+	if pressure > 240 {
+		return 240
+	}
+	return pressure
+}
+
+func targetRemainingSteps(generation int) int {
+	if generation <= 1 {
+		return 42
+	}
+	return maxInt(0, 42-(generation-1)*4)
+}
+
+func playerLine(p PlayerSnapshot) string {
+	flags := ""
+	if p.Active {
+		flags += "*"
+	}
+	if p.Passed {
+		flags += "P"
+	}
+	return fmt.Sprintf("%s%s TR=%d VP=%d MC=%d+%d steel=%d+%d tit=%d+%d plants=%d+%d energy=%d+%d heat=%d+%d hand=%d cities=%d blue=%d tags=%s",
+		p.Color, flags, p.TR, p.VP, p.MC, p.MCProd, p.Steel, p.SteelProd, p.Titanium, p.TitaniumProd,
+		p.Plants, p.PlantProd, p.Energy, p.EnergyProd, p.Heat, p.HeatProd, p.CardsInHand, p.Cities, p.BlueActions, tagsSummary(p.Tags))
+}
+
+func playerLines(players []PlayerSnapshot) []string {
+	lines := make([]string, 0, len(players))
+	for _, p := range players {
+		lines = append(lines, playerLine(p))
+	}
+	return lines
+}
+
+func tagsSummary(tags map[string]int) string {
+	if len(tags) == 0 {
+		return "-"
+	}
+	preferred := []string{"building", "space", "science", "earth", "jovian", "plant", "microbe", "animal", "city", "power", "venus", "moon"}
+	parts := []string{}
+	seen := map[string]bool{}
+	for _, tag := range preferred {
+		if n := tags[tag]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%s:%d", tag, n))
+			seen[tag] = true
+		}
+	}
+	rest := []string{}
+	for tag, n := range tags {
+		if !seen[tag] && n > 0 {
+			rest = append(rest, fmt.Sprintf("%s:%d", tag, n))
+		}
+	}
+	sort.Strings(rest)
+	parts = append(parts, rest...)
+	if len(parts) > 10 {
+		parts = parts[:10]
+	}
+	return strings.Join(parts, ",")
+}
+
+func cardModelsSummary(v any, limit int) []string {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := []string{}
+	for i, item := range arr {
+		if i >= limit {
+			out = append(out, "...")
+			break
+		}
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name := fmt.Sprint(m["name"])
+		if cost := num(m["calculatedCost"]); cost > 0 {
+			name = fmt.Sprintf("%s(c%d)", name, cost)
+		}
+		out = append(out, name)
+	}
+	return out
 }
 
 func tableauSummary(model map[string]any, myColor string) string {
@@ -320,146 +1235,487 @@ func tableauSummary(model map[string]any, myColor string) string {
 	return strings.Join(parts, ";")
 }
 
-func milestonesSummary(game map[string]any, myColor string) string {
+func collectMilestones(game map[string]any, myColor string) []MilestoneState {
 	items, _ := game["milestones"].([]any)
-	parts := []string{}
+	out := []MilestoneState{}
 	for _, item := range items {
 		m, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
-		name := fmt.Sprint(m["name"])
-		claimed := fmt.Sprint(m["color"])
-		if claimed != "<nil>" && claimed != "" {
-			parts = append(parts, fmt.Sprintf("%s:claimed:%s", name, claimed))
+		ms := MilestoneState{Name: fmt.Sprint(m["name"]), Mine: -1, BestOther: -1}
+		if claimed := cleanColor(m["color"]); claimed != "" {
+			ms.ClaimedBy = claimed
+			out = append(out, ms)
 			continue
 		}
-		mine, bestOther := "?", "?"
-		claimable := false
 		if scores, ok := m["scores"].([]any); ok {
-			best := -1
 			for _, s := range scores {
 				sm, ok := s.(map[string]any)
 				if !ok {
 					continue
 				}
-				score := int(num(sm["score"]))
+				score := num(sm["score"])
 				color := fmt.Sprint(sm["color"])
 				if color == myColor {
-					mine = fmt.Sprint(score)
-					if sm["claimable"] == true {
-						claimable = true
-					}
-				} else if score > best {
-					best = score
-					bestOther = fmt.Sprint(score)
+					ms.Mine = score
+					ms.Claimable = sm["claimable"] == true
+				} else if score > ms.BestOther {
+					ms.BestOther = score
 				}
 			}
 		}
+		out = append(out, ms)
+	}
+	return out
+}
+
+func milestonesSummary(items []MilestoneState) string {
+	parts := []string{}
+	for _, m := range items {
+		if m.ClaimedBy != "" {
+			parts = append(parts, fmt.Sprintf("%s:claimed:%s", m.Name, m.ClaimedBy))
+			continue
+		}
 		flag := ""
-		if claimable {
+		if m.Claimable {
 			flag = ":CLAIMABLE"
 		}
-		parts = append(parts, fmt.Sprintf("%s:me%s/bestOther%s%s", name, mine, bestOther, flag))
+		parts = append(parts, fmt.Sprintf("%s:me%s/bestOther%s%s", m.Name, scoreString(m.Mine), scoreString(m.BestOther), flag))
 	}
 	return strings.Join(parts, ";")
 }
 
-func awardsSummary(game map[string]any, myColor string) string {
+func collectAwards(game map[string]any, myColor string) []AwardState {
 	items, _ := game["awards"].([]any)
-	parts := []string{}
+	out := []AwardState{}
 	for _, item := range items {
 		m, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
-		name := fmt.Sprint(m["name"])
-		funded := fmt.Sprint(m["color"])
-		mine, best, rank := "?", -1, 1
+		aw := AwardState{Name: fmt.Sprint(m["name"]), Mine: -1, Best: -1, BestOther: -1, Rank: 1, FundedBy: cleanColor(m["color"])}
+		myScore := -1
 		if scores, ok := m["scores"].([]any); ok {
-			myScore := -1
 			for _, s := range scores {
 				sm, ok := s.(map[string]any)
 				if !ok {
 					continue
 				}
-				score := int(num(sm["score"]))
-				if score > best {
-					best = score
+				score := num(sm["score"])
+				color := fmt.Sprint(sm["color"])
+				if score > aw.Best {
+					aw.Best = score
 				}
-				if fmt.Sprint(sm["color"]) == myColor {
+				if color == myColor {
 					myScore = score
-					mine = fmt.Sprint(score)
+					aw.Mine = score
+				} else if score > aw.BestOther {
+					aw.BestOther = score
 				}
 			}
 			for _, s := range scores {
 				sm, ok := s.(map[string]any)
-				if ok && int(num(sm["score"])) > myScore {
-					rank++
+				if ok && num(sm["score"]) > myScore {
+					aw.Rank++
 				}
 			}
 		}
+		out = append(out, aw)
+	}
+	return out
+}
+
+func awardsSummary(items []AwardState) string {
+	parts := []string{}
+	for _, a := range items {
 		status := "open"
-		if funded != "<nil>" && funded != "" {
-			status = "funded:" + funded
+		if a.FundedBy != "" {
+			status = "funded:" + a.FundedBy
 		}
-		parts = append(parts, fmt.Sprintf("%s:%s:me%s/best%d/rank%d", name, status, mine, best, rank))
+		parts = append(parts, fmt.Sprintf("%s:%s:me%s/best%d/bestOther%s/rank%d", a.Name, status, scoreString(a.Mine), a.Best, scoreString(a.BestOther), a.Rank))
 	}
 	return strings.Join(parts, ";")
 }
 
-func boardSummary(game map[string]any, myColor string) string {
-	spacesRaw, _ := game["spaces"].([]any)
-	spaces := make([]map[string]any, 0, len(spacesRaw))
-	for _, s := range spacesRaw {
-		if m, ok := s.(map[string]any); ok && num(m["x"]) >= 0 {
-			spaces = append(spaces, m)
-		}
+func cleanColor(v any) string {
+	return cleanString(v)
+}
+
+func cleanString(v any) string {
+	s := fmt.Sprint(v)
+	if s == "<nil>" || s == "" {
+		return ""
 	}
-	parts := []string{}
-	for _, s := range spaces {
-		if s["tileType"] != nil {
+	return s
+}
+
+func scoreString(v int) string {
+	if v < 0 {
+		return "?"
+	}
+	return fmt.Sprint(v)
+}
+
+func analyzeBoard(game map[string]any, myColor string) BoardAnalysis {
+	spacesRaw, _ := game["spaces"].([]any)
+	board := BoardAnalysis{Spaces: map[string]*BoardSpace{}}
+	byCoord := map[string]*BoardSpace{}
+	maxY := 0
+	for _, s := range spacesRaw {
+		m, ok := s.(map[string]any)
+		if !ok {
 			continue
 		}
-		myCity, oppCity, myGreen, ocean := 0, 0, 0, 0
-		for _, n := range spaces {
-			if !adjacent(s, n) {
+		spaceType := strings.ToLower(fmt.Sprint(m["spaceType"]))
+		x, y := num(m["x"]), num(m["y"])
+		if x < 0 || y < 0 || spaceType == "colony" {
+			continue
+		}
+		id := fmt.Sprint(m["id"])
+		if id == "" || id == "<nil>" {
+			continue
+		}
+		space := &BoardSpace{
+			ID:        id,
+			X:         x,
+			Y:         y,
+			SpaceType: spaceType,
+			Bonus:     bonusNames(m["bonus"]),
+			TileType:  tileTypeName(m["tileType"]),
+			Color:     cleanColor(m["color"]),
+			Highlight: cleanColor(m["highlight"]),
+		}
+		board.Spaces[id] = space
+		byCoord[coordKey(x, y)] = space
+		if y > maxY {
+			maxY = y
+		}
+	}
+	for _, space := range orderedBoardSpaces(board.Spaces) {
+		for _, coord := range adjacentCoords(space.X, space.Y, maxY) {
+			adj := byCoord[coordKey(coord[0], coord[1])]
+			if adj == nil {
 				continue
 			}
-			tile := strings.ToLower(fmt.Sprint(n["tileType"]))
-			color := fmt.Sprint(n["color"])
-			switch tile {
-			case "city", "capital", "city/greenery":
-				if color == myColor {
-					myCity++
-				} else if color != "<nil>" && color != "" {
-					oppCity++
-				}
-			case "greenery":
-				if color == myColor {
-					myGreen++
-				}
-			case "ocean":
-				ocean++
-			}
-		}
-		if myCity+oppCity+myGreen+ocean > 0 {
-			parts = append(parts, fmt.Sprintf("%v:c%d/oC%d/g%d/ocean%d/bonus%v", s["id"], myCity, oppCity, myGreen, ocean, s["bonus"]))
+			space.Adjacent = append(space.Adjacent, adj.ID)
+			classifyAdjacentSpace(space, adj, myColor)
 		}
 	}
-	if len(parts) > 70 {
-		parts = parts[:70]
-	}
-	return strings.Join(parts, ";")
+	return board
 }
 
-func adjacent(a, b map[string]any) bool {
-	if fmt.Sprint(a["id"]) == fmt.Sprint(b["id"]) {
-		return false
+func classifyAdjacentSpace(space *BoardSpace, adj *BoardSpace, myColor string) {
+	if adj.TileType == "" {
+		space.AdjacentEmpty++
+		return
 	}
-	dx := abs(num(a["x"]) - num(b["x"]))
-	dy := abs(num(a["y"]) - num(b["y"]))
-	return (dy == 0 && dx == 1) || (dy == 1 && dx <= 1)
+	if isOceanTile(adj.TileType) {
+		space.AdjacentOceans++
+	}
+	if isCityTile(adj.TileType) {
+		if adj.Color == myColor {
+			space.AdjacentMyCities++
+		} else if adj.Color != "" {
+			space.AdjacentOpponentCities++
+		}
+	}
+	if isGreeneryTile(adj.TileType) {
+		if adj.Color == myColor {
+			space.AdjacentMyGreeneries++
+		} else if adj.Color != "" {
+			space.AdjacentOpponentGreeneries++
+		}
+	}
+}
+
+func (b BoardAnalysis) Summary() string {
+	if len(b.Spaces) == 0 {
+		return "unavailable"
+	}
+	occupied := []string{}
+	type candidate struct {
+		rank int
+		text string
+	}
+	candidates := []candidate{}
+	for _, space := range orderedBoardSpaces(b.Spaces) {
+		if space.TileType != "" {
+			owner := space.Color
+			if owner == "" {
+				owner = "-"
+			}
+			occupied = append(occupied, fmt.Sprintf("%s@%d,%d=%s:%s", space.ID, space.X, space.Y, space.TileType, owner))
+			continue
+		}
+		if !space.HasPlacementSignal() {
+			continue
+		}
+		candidates = append(candidates, candidate{rank: spaceCandidateRank(space), text: space.Brief()})
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].rank != candidates[j].rank {
+			return candidates[i].rank > candidates[j].rank
+		}
+		return candidates[i].text < candidates[j].text
+	})
+	if len(occupied) > 60 {
+		occupied = append(occupied[:60], "...")
+	}
+	candidateTexts := []string{}
+	for i, candidate := range candidates {
+		if i >= 45 {
+			candidateTexts = append(candidateTexts, "...")
+			break
+		}
+		candidateTexts = append(candidateTexts, candidate.text)
+	}
+	return fmt.Sprintf("tiles[%s] candidates[%s]", strings.Join(occupied, ";"), strings.Join(candidateTexts, ";"))
+}
+
+func (b BoardAnalysis) Space(id string) *BoardSpace {
+	if b.Spaces == nil {
+		return nil
+	}
+	return b.Spaces[id]
+}
+
+func (b BoardAnalysis) OptionSummary(id string, kind string) string {
+	space := b.Space(id)
+	if space == nil {
+		return ""
+	}
+	parts := []string{fmt.Sprintf("space=%s@%d,%d", space.ID, space.X, space.Y)}
+	if kind != "" {
+		parts = append(parts, "kind="+kind)
+	}
+	if space.SpaceType != "" {
+		parts = append(parts, "type="+space.SpaceType)
+	}
+	if space.Highlight != "" {
+		parts = append(parts, "mark="+space.Highlight)
+	}
+	if len(space.Bonus) > 0 {
+		parts = append(parts, "bonus="+strings.Join(space.Bonus, "+"))
+	}
+	if kind == "city" {
+		parts = append(parts, fmt.Sprintf("cityVPNow=%d futureGreen=%d", cityCurrentVP(space), cityFutureGreeneryPotentialOnBoard(b, space)))
+	}
+	parts = append(parts, fmt.Sprintf("adj{ownCity:%d,oppCity:%d,ownGreen:%d,oppGreen:%d,ocean:%d,empty:%d}",
+		space.AdjacentMyCities, space.AdjacentOpponentCities, space.AdjacentMyGreeneries, space.AdjacentOpponentGreeneries, space.AdjacentOceans, space.AdjacentEmpty))
+	return strings.Join(parts, " ")
+}
+
+func (s *BoardSpace) HasPlacementSignal() bool {
+	return len(s.Bonus) > 0 ||
+		s.AdjacentMyCities+s.AdjacentOpponentCities+s.AdjacentMyGreeneries+s.AdjacentOpponentGreeneries+s.AdjacentOceans > 0
+}
+
+func (s *BoardSpace) Brief() string {
+	parts := []string{fmt.Sprintf("%s@%d,%d", s.ID, s.X, s.Y)}
+	if s.Highlight != "" {
+		parts = append(parts, "mark="+s.Highlight)
+	}
+	if len(s.Bonus) > 0 {
+		parts = append(parts, "bonus="+strings.Join(s.Bonus, "+"))
+	}
+	parts = append(parts, fmt.Sprintf("adj=c%d/oC%d/g%d/oG%d/oc%d/e%d",
+		s.AdjacentMyCities, s.AdjacentOpponentCities, s.AdjacentMyGreeneries, s.AdjacentOpponentGreeneries, s.AdjacentOceans, s.AdjacentEmpty))
+	return strings.Join(parts, ":")
+}
+
+func spaceCandidateRank(space *BoardSpace) int {
+	score := len(space.Bonus) * 12
+	score += space.AdjacentMyCities * 120
+	score += space.AdjacentMyGreeneries * 45
+	score += space.AdjacentOpponentGreeneries * 35
+	score += space.AdjacentOceans * 30
+	score -= space.AdjacentOpponentCities * 55
+	if space.Highlight == "noctis" || space.Highlight == "volcanic" {
+		score += 20
+	}
+	return score
+}
+
+func orderedBoardSpaces(spaces map[string]*BoardSpace) []*BoardSpace {
+	out := make([]*BoardSpace, 0, len(spaces))
+	for _, space := range spaces {
+		out = append(out, space)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Y != out[j].Y {
+			return out[i].Y < out[j].Y
+		}
+		if out[i].X != out[j].X {
+			return out[i].X < out[j].X
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func adjacentCoords(x, y, maxY int) [][2]int {
+	middleRow := maxY / 2
+	left := [2]int{x - 1, y}
+	right := [2]int{x + 1, y}
+	topLeft := [2]int{x, y - 1}
+	topRight := [2]int{x, y - 1}
+	bottomLeft := [2]int{x, y + 1}
+	bottomRight := [2]int{x, y + 1}
+	if y < middleRow {
+		bottomLeft[0]--
+		topRight[0]++
+	} else if y == middleRow {
+		bottomRight[0]++
+		topRight[0]++
+	} else {
+		bottomRight[0]++
+		topLeft[0]--
+	}
+	return [][2]int{topLeft, topRight, right, bottomRight, bottomLeft, left}
+}
+
+func coordKey(x, y int) string {
+	return fmt.Sprintf("%d,%d", x, y)
+}
+
+func tileTypeName(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch x := v.(type) {
+	case float64:
+		return tileTypeNameByNumber(int(x))
+	case int:
+		return tileTypeNameByNumber(x)
+	case string:
+		x = strings.TrimSpace(x)
+		if x == "" || x == "<nil>" {
+			return ""
+		}
+		if n, err := strconv.Atoi(x); err == nil {
+			return tileTypeNameByNumber(n)
+		}
+		return normalizeText(x)
+	default:
+		return normalizeText(fmt.Sprint(v))
+	}
+}
+
+func tileTypeNameByNumber(n int) string {
+	switch n {
+	case 0:
+		return "greenery"
+	case 1:
+		return "ocean"
+	case 2:
+		return "city"
+	case 3:
+		return "capital"
+	case 20:
+		return "ocean city"
+	case 21:
+		return "ocean farm"
+	case 22:
+		return "ocean sanctuary"
+	case 36:
+		return "wetlands"
+	case 37:
+		return "red city"
+	case 43:
+		return "new holland"
+	default:
+		return fmt.Sprintf("tile%d", n)
+	}
+}
+
+func bonusNames(v any) []string {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := []string{}
+	for _, item := range arr {
+		if name := bonusName(item); name != "" {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func bonusName(v any) string {
+	switch x := v.(type) {
+	case float64:
+		return bonusNameByNumber(int(x))
+	case int:
+		return bonusNameByNumber(x)
+	case string:
+		x = strings.TrimSpace(x)
+		if x == "" || x == "<nil>" {
+			return ""
+		}
+		if n, err := strconv.Atoi(x); err == nil {
+			return bonusNameByNumber(n)
+		}
+		return normalizeText(x)
+	default:
+		return normalizeText(fmt.Sprint(v))
+	}
+}
+
+func bonusNameByNumber(n int) string {
+	switch n {
+	case 0:
+		return "titanium"
+	case 1:
+		return "steel"
+	case 2:
+		return "plant"
+	case 3:
+		return "card"
+	case 4:
+		return "heat"
+	case 5:
+		return "ocean"
+	case 6:
+		return "mc"
+	case 7:
+		return "animal"
+	case 8:
+		return "microbe"
+	case 9:
+		return "energy"
+	case 10:
+		return "data"
+	case 11:
+		return "science"
+	case 12:
+		return "energy-production"
+	case 13, 18:
+		return "temperature"
+	case 15:
+		return "asteroid"
+	case 16:
+		return "delegate"
+	case 17:
+		return "colony"
+	default:
+		return fmt.Sprintf("bonus%d", n)
+	}
+}
+
+func isCityTile(tile string) bool {
+	tile = normalizeText(tile)
+	return tile == "city" || tile == "capital" || tile == "red city" || tile == "new holland" || strings.Contains(tile, "city")
+}
+
+func isGreeneryTile(tile string) bool {
+	return normalizeText(tile) == "greenery"
+}
+
+func isOceanTile(tile string) bool {
+	tile = normalizeText(tile)
+	return tile == "ocean" || tile == "wetlands" || strings.Contains(tile, "ocean") || tile == "new holland"
 }
 
 func num(v any) int {
@@ -480,9 +1736,12 @@ func cardInfoSection(actions []BotAction) string {
 	lines := []string{}
 	for _, a := range actions {
 		for _, title := range a.Titles {
-			if strings.HasPrefix(title, "card ") && !seen[title] {
-				seen[title] = true
-				lines = append(lines, title)
+			if strings.HasPrefix(title, "card ") {
+				line := cardInfoLine(title)
+				if !seen[line] {
+					seen[line] = true
+					lines = append(lines, line)
+				}
 			}
 		}
 	}
@@ -492,6 +1751,48 @@ func cardInfoSection(actions []BotAction) string {
 	return "\nCards:\n" + strings.Join(lines, "\n")
 }
 
+func cardInfoLine(title string) string {
+	if line, ok := standardProjectCardInfo(title); ok {
+		return line
+	}
+	return title
+}
+
+func standardProjectCardInfo(title string) (string, bool) {
+	if !strings.HasPrefix(title, "card ") {
+		return "", false
+	}
+	body := strings.TrimSpace(strings.TrimPrefix(title, "card "))
+	if strings.Contains(body, ": type=") {
+		return "", false
+	}
+	name := strings.TrimSuffix(body, ":SP")
+	name = strings.TrimSpace(name)
+	canonical, cost, desc, ok := standardProjectInfo(name)
+	if !ok {
+		return "", false
+	}
+	return fmt.Sprintf("card %s:SP type=standard-project cost=%d desc=%s", canonical, cost, desc), true
+}
+
+func standardProjectInfo(card string) (string, int, string, bool) {
+	switch strings.ToLower(strings.TrimSpace(card)) {
+	case "sell patents":
+		return "Sell Patents", 0, "Sell any number of cards from hand for 1 MC each.", true
+	case "power plant":
+		return "Power Plant", 11, "Increase your energy production 1 step.", true
+	case "asteroid":
+		return "Asteroid", 14, "Raise temperature 1 step; remove up to 3 plants from any player.", true
+	case "aquifer":
+		return "Aquifer", 18, "Place an ocean tile.", true
+	case "greenery":
+		return "Greenery", 23, "Place a greenery tile; raise oxygen 1 step if possible.", true
+	case "city":
+		return "City", 25, "Place a city tile; increase your MC production 1 step. At game end, each city scores 1 VP per adjacent greenery, including opponent greeneries.", true
+	default:
+		return "", 0, "", false
+	}
+}
 func nonCardTitles(titles []string) []string {
 	out := []string{}
 	for _, title := range titles {
@@ -502,17 +1803,55 @@ func nonCardTitles(titles []string) []string {
 	return out
 }
 
-func actionSummary(a BotAction) string {
+func actionSummary(a BotAction, state *StateSnapshot) string {
 	t := strings.Join(nonCardTitles(a.Titles), " > ")
 	card := findString(a.Response, "card")
 	cards := findCards(a.Response)
+	spaceHint := ""
+	if id := findString(a.Response, "spaceId"); id != "" {
+		spaceHint = spaceActionHint(a, state, id)
+	}
+	details := cardDetailsByName(a.Titles)
+	cityHint := ""
+	if spaceHint == "" && actionPlacesCity(a, card, details) {
+		cityHint = bestCitySiteSummary(state)
+	}
 	if card != "" {
-		return strings.TrimSpace(t + " card=" + card + paymentSummary(a.Response))
+		return strings.TrimSpace(t + " card=" + card + paymentSummary(a.Response) + " " + spaceHint + " " + cityHint)
 	}
 	if len(cards) > 0 {
-		return strings.TrimSpace(t + " cards=" + strings.Join(cards, ","))
+		return strings.TrimSpace(t + " cards=" + strings.Join(cards, ",") + " " + spaceHint + " " + cityHint)
+	}
+	if spaceHint != "" {
+		t = strings.TrimSpace(t + " " + spaceHint)
 	}
 	return strings.TrimSpace(t + " " + truncate(pretty(stripZeroValues(a.Response)), 160))
+}
+
+func spaceActionHint(a BotAction, state *StateSnapshot, id string) string {
+	if state == nil {
+		return "space=" + id
+	}
+	if summary := state.Board.OptionSummary(id, placementKind(a)); summary != "" {
+		return summary
+	}
+	return "space=" + id
+}
+
+func placementKind(a BotAction) string {
+	text := normalizeText(pretty(a.Response) + " " + strings.Join(a.Titles, " "))
+	switch {
+	case strings.Contains(text, "greenery"):
+		return "greenery"
+	case strings.Contains(text, "city") || strings.Contains(text, "capital"):
+		return "city"
+	case strings.Contains(text, "ocean") || strings.Contains(text, "aquifer"):
+		return "ocean"
+	case strings.Contains(text, "volcanic") || strings.Contains(text, "lava"):
+		return "volcanic"
+	default:
+		return "tile"
+	}
 }
 
 func paymentSummary(v any) string {
@@ -530,6 +1869,959 @@ func paymentSummary(v any) string {
 		return ""
 	}
 	return " payment={" + strings.Join(parts, ",") + "}"
+}
+
+func strategicScore(a BotAction, state *StateSnapshot) int {
+	text := normalizeText(pretty(a.Response) + " " + strings.Join(a.Titles, " "))
+	details := cardDetailsByName(a.Titles)
+	if strings.Contains(text, "sell patents") {
+		return -10000
+	}
+	if strings.Contains(text, `"type":"initialcards"`) {
+		return cardSelectionScore(a, state, details, true)
+	}
+	if strings.Contains(text, `"type":"card"`) && cardChoicePrompt(text) {
+		return cardSelectionScore(a, state, details, false)
+	}
+	if strings.Contains(text, "milestone") {
+		return milestoneActionScore(text, state)
+	}
+	if strings.Contains(text, `"type":"projectcard"`) {
+		card := findString(a.Response, "card")
+		if isStandardProject(card) {
+			return standardProjectScore(card, state) + paymentQualityScore(a, state, CardEval{Name: card})
+		}
+		detail := details[card]
+		if detail.Name == "" {
+			detail = CardEval{Name: card}
+		}
+		score := 500 + cardPlayValue(detail, state) + paymentQualityScore(a, state, detail)
+		if actionPlacesCity(a, card, details) {
+			score += cityProjectPlacementScore(state)
+		}
+		return score
+	}
+	if strings.Contains(text, "convert heat") {
+		if state != nil && state.Temperature >= maxTemperature {
+			return -500
+		}
+		return 760 + terraformingPressure(state)
+	}
+	if strings.Contains(text, "convert plants") {
+		score := 820 + terraformingPressure(state)
+		if state != nil && state.Oxygen >= maxOxygen {
+			score -= 120
+		}
+		return score
+	}
+	if strings.Contains(text, "action") {
+		return 320 + blueActionScore(details, text, state)
+	}
+	if strings.Contains(text, "award") {
+		return awardActionScore(text, state)
+	}
+	if strings.Contains(text, `"type":"space"`) {
+		return placementScore(a, state)
+	}
+	if strings.Contains(text, "pass") {
+		return -9000
+	}
+	return cardSelectionScore(a, state, details, false)
+}
+
+func milestoneActionScore(text string, state *StateSnapshot) int {
+	score := 850
+	if state == nil {
+		return score
+	}
+	for _, m := range state.Milestones {
+		if strings.Contains(text, normalizeText(m.Name)) {
+			if m.Claimable {
+				score += 250
+			}
+			if m.BestOther >= 0 && m.Mine >= 0 && m.BestOther >= m.Mine-1 {
+				score += 80
+			}
+			break
+		}
+	}
+	return score
+}
+
+func awardActionScore(text string, state *StateSnapshot) int {
+	if state == nil {
+		return 220
+	}
+	funded := 0
+	for _, a := range state.Awards {
+		if a.FundedBy != "" {
+			funded++
+		}
+	}
+	costPenalty := []int{40, 70, 100}
+	if funded > 2 {
+		funded = 2
+	}
+	for _, a := range state.Awards {
+		if !strings.Contains(text, normalizeText(a.Name)) {
+			continue
+		}
+		stage := gameStage(state)
+		margin := a.Mine - a.BestOther
+		score := 180 - costPenalty[funded]
+		if a.Rank == 1 && margin >= 1 {
+			score = 560 + margin*25 - costPenalty[funded]
+		} else if a.Rank == 1 {
+			score = 430 - costPenalty[funded]
+		} else if a.Rank == 2 && stage != "late" && a.Best-a.Mine <= 2 {
+			score = 280 - costPenalty[funded]
+		}
+		if noMilestonesClaimed(state) && stage != "late" {
+			score -= 420
+			if a.Rank == 1 && margin >= 3 {
+				score += 140
+			}
+		}
+		return score
+	}
+	return 160
+}
+
+func noMilestonesClaimed(state *StateSnapshot) bool {
+	if state == nil {
+		return false
+	}
+	for _, m := range state.Milestones {
+		if m.ClaimedBy != "" {
+			return false
+		}
+	}
+	return len(state.Milestones) > 0
+}
+
+func cardSelectionScore(a BotAction, state *StateSnapshot, details map[string]CardEval, initial bool) int {
+	selected := selectedCardNames(a)
+	if len(selected) == 0 {
+		return -200
+	}
+	score := 0
+	projectCount := 0
+	weakProjects := 0
+	beginnerCorp := false
+	for _, name := range selected {
+		detail := details[name]
+		if detail.Name == "" {
+			detail = CardEval{Name: name}
+		}
+		value := cardKeepValue(detail, state)
+		score += value
+		if strings.EqualFold(name, "Beginner Corporation") {
+			beginnerCorp = true
+		}
+		if isProjectCardType(detail.Type) || (detail.Type == "" && !strings.Contains(strings.ToLower(name), "corporation")) {
+			projectCount++
+			if value < 35 {
+				weakProjects++
+			}
+		}
+	}
+	if initial {
+		if !beginnerCorp {
+			score -= projectCount * 14
+			if projectCount < 4 {
+				score -= (4 - projectCount) * 35
+			}
+			if projectCount > 7 {
+				score -= (projectCount - 7) * 65
+			}
+			score -= weakProjects * 30
+		} else {
+			score += projectCount * 8
+		}
+	} else {
+		score -= projectCount * 5
+		score -= weakProjects * 12
+	}
+	return score
+}
+
+func cardKeepValue(card CardEval, state *StateSnapshot) int {
+	stage := "mid"
+	if state != nil {
+		stage = gameStage(state)
+	}
+	text := normalizeText(card.Name + " " + card.Type + " " + strings.Join(card.Tags, " ") + " " + card.Desc)
+	score := 20
+	if card.Type == "corporation" {
+		score = 110 + cardNameBonus(card.Name)
+		score += keywordStrategyScore(text, stage, true)
+		return score
+	}
+	if card.Type == "prelude" {
+		score = 105 + keywordStrategyScore(text, stage, true) + cardNameBonus(card.Name)/2
+		return score
+	}
+	score += keywordStrategyScore(text, stage, false)
+	score += cardNameBonus(card.Name)
+	if pressure := terraformingPressure(state); pressure > 0 {
+		if hasTerraformingText(text) {
+			score += 35 + pressure/2
+		}
+		if hasEngineText(text) && !hasTerraformingText(text) {
+			score -= pressure / 3
+			if card.Cost >= 20 {
+				score -= pressure / 5
+			}
+		}
+	}
+	if card.Action {
+		if stage == "late" {
+			score += 12
+		} else {
+			score += 45
+		}
+	}
+	if card.VP > 0 {
+		switch stage {
+		case "early":
+			score += card.VP * 8
+		case "late":
+			score += card.VP * 28
+		default:
+			score += card.VP * 16
+		}
+	}
+	if card.SpecialVP {
+		if stage == "early" {
+			score += 15
+		} else {
+			score += 45
+		}
+	}
+	if len(card.Tags) > 0 {
+		score += tagScore(card.Tags, stage)
+	}
+	if card.Cost > 0 {
+		switch stage {
+		case "early":
+			score -= card.Cost / 2
+			if card.Cost >= 25 {
+				score -= 25
+			}
+		case "late":
+			score -= card.Cost / 4
+		default:
+			score -= card.Cost / 3
+		}
+	}
+	if isDistantRequirement(text, state) {
+		score -= 55
+	}
+	if isPureVP(text, card) && stage == "early" {
+		score -= 45
+	}
+	return score
+}
+
+func cardPlayValue(card CardEval, state *StateSnapshot) int {
+	value := cardKeepValue(card, state)
+	if state == nil {
+		return value
+	}
+	stage := gameStage(state)
+	text := normalizeText(card.Name + " " + card.Type + " " + strings.Join(card.Tags, " ") + " " + card.Desc)
+	if pressure := terraformingPressure(state); pressure > 0 {
+		if hasTerraformingText(text) {
+			value += 45 + pressure/2
+		}
+		if hasEngineText(text) && !hasTerraformingText(text) {
+			value -= 35 + pressure/2
+		}
+	}
+	if stage == "late" && containsAny(text, "production", "draw", "discount", "cards cost") && !containsAny(text, "victory", "vp", "raise", "place a greenery", "ocean", "temperature", "oxygen") {
+		value -= 80
+	}
+	if stage == "early" && isPureVP(text, card) {
+		value -= 35
+	}
+	return value
+}
+
+func keywordStrategyScore(text string, stage string, free bool) int {
+	score := 0
+	economy := 70
+	tempo := 55
+	if stage == "late" {
+		economy = 14
+		tempo = 85
+	}
+	if containsAny(text, "mc production", "megacredit production", "credits production") {
+		score += economy
+	}
+	if containsAny(text, "steel production", "titanium production") {
+		score += economy + 10
+	}
+	if containsAny(text, "plant production", "heat production") {
+		score += economy
+		if stage != "late" {
+			score += 15
+		}
+	}
+	if strings.Contains(text, "energy production") {
+		if stage == "late" {
+			score += 8
+		} else {
+			score += 45
+		}
+	}
+	if containsAny(text, "draw", "take 1 card", "take 2 cards", "card into your hand", "cards into your hand") && strings.Contains(text, "card") {
+		if stage == "late" {
+			score += 25
+		} else {
+			score += 85
+		}
+	}
+	if containsAny(text, "discount", "decrease the cost", "cards cost", "less to play") {
+		if stage == "late" {
+			score += 20
+		} else {
+			score += 85
+		}
+	}
+	if containsAny(text, "raise temperature", "increase temperature", "temperature 1 step", "temperature 2 steps") {
+		score += tempo
+	}
+	if containsAny(text, "raise oxygen", "increase oxygen", "oxygen 1 step", "place a greenery", "greenery tile") {
+		score += tempo + 15
+	}
+	if containsAny(text, "ocean tile", "place an ocean", "add ocean") {
+		score += tempo + 10
+	}
+	if containsAny(text, "terraforming rating", "raise your tr", "tr 1 step") {
+		score += tempo
+	}
+	if strings.Contains(text, "city tile") {
+		if stage == "early" {
+			score += 15
+		} else {
+			score += 35
+		}
+	}
+	if containsAny(text, "add 1 animal", "add an animal", "add 1 microbe", "add a microbe", "add 1 floater", "add a floater") {
+		if stage == "early" {
+			score += 35
+		} else {
+			score += 55
+		}
+	}
+	if containsAny(text, "remove", "opponent", "any player") && containsAny(text, "plants", "plant") {
+		score += 35
+	}
+	if strings.Contains(text, "decrease your") && strings.Contains(text, "production") && !free {
+		score -= 25
+	}
+	return score
+}
+
+func cardNameBonus(name string) int {
+	switch strings.ToLower(name) {
+	case "earth catapult", "anti-gravity technology":
+		return 125
+	case "ai central", "mars university", "development center", "inventors' guild", "business network":
+		return 95
+	case "research outpost", "mass converter", "quantum extractor", "shuttles":
+		return 85
+	case "sponsors", "acquired company", "cartel", "luna metropolis":
+		return 70
+	case "viral enhancers", "decomposers", "pets", "arctic algae":
+		return 70
+	case "search for life":
+		return 35
+	case "immigration shuttles", "ganymede colony", "terraforming ganymede":
+		return 60
+	}
+	return 0
+}
+
+func tagScore(tags []string, stage string) int {
+	score := 0
+	for _, tag := range tags {
+		switch strings.ToLower(strings.TrimSpace(tag)) {
+		case "science":
+			if stage == "late" {
+				score += 10
+			} else {
+				score += 22
+			}
+		case "earth", "jovian":
+			score += 16
+		case "building", "space":
+			score += 9
+		case "plant", "microbe", "animal":
+			score += 10
+		case "power":
+			score += 8
+		}
+	}
+	return score
+}
+
+func standardProjectScore(card string, state *StateSnapshot) int {
+	stage := "mid"
+	pressure := 0
+	tempLeft, oxyLeft, oceanLeft := 0, 0, 0
+	if state != nil {
+		stage = gameStage(state)
+		pressure = terraformingPressure(state)
+		tempLeft = remainingTemperatureSteps(state)
+		oxyLeft = remainingOxygenSteps(state)
+		oceanLeft = remainingOceanSteps(state)
+	}
+	switch strings.ToLower(card) {
+	case "city", "city:sp":
+		score := 70
+		site, hasSite := bestCitySite(state)
+		if hasSite {
+			score += site.Score
+			if site.CurrentVP >= 2 {
+				score += 35
+			}
+		} else if state != nil {
+			score -= 180
+		}
+		if stage == "late" {
+			score += 55
+			if hasSite {
+				score += site.CurrentVP * 25
+			}
+		}
+		if state != nil && state.RemainingGlobalStep > 0 {
+			if !hasSite || (site.CurrentVP < 2 && stage != "late") {
+				score -= pressure / 3
+			} else if stage != "late" {
+				score -= pressure / 8
+			}
+		}
+		if state != nil && state.My.Cities == 0 && stage != "late" {
+			score += 15
+		}
+		return score
+	case "greenery", "greenery:sp":
+		score := 145
+		if oxyLeft > 0 {
+			score += 80 + pressure/2 + oxyLeft*5
+		}
+		if state != nil && state.My.Cities > 0 {
+			score += 35
+		}
+		if stage == "late" {
+			score += 45
+		}
+		return score
+	case "aquifer", "aquifer:sp":
+		score := 135
+		if state != nil && oceanLeft <= 0 {
+			return -500
+		}
+		if oceanLeft > 0 {
+			score += 35 + pressure/2 + oceanLeft*12
+		}
+		if state != nil && state.Generation >= 6 && oceanLeft >= 4 {
+			score += 35
+		}
+		return score
+	case "asteroid:sp":
+		score := 135
+		if state != nil && tempLeft <= 0 {
+			return -500
+		}
+		if tempLeft > 0 {
+			score += 35 + pressure/2 + tempLeft*8
+		}
+		if exposedOpponentPlants(state) {
+			score += 45
+		}
+		if state != nil && state.Generation >= 8 && state.My.HeatProd < 4 && tempLeft >= 6 {
+			score += 35
+		}
+		return score
+	case "power plant:sp":
+		score := 15
+		if state != nil && state.My.EnergyProd <= 0 && stage != "late" {
+			score += 20
+		}
+		return score
+	}
+	return 60
+}
+
+func exposedOpponentPlants(state *StateSnapshot) bool {
+	if state == nil {
+		return false
+	}
+	for _, p := range state.Players {
+		if p.Color != state.My.Color && p.Plants >= 7 && !p.Passed {
+			return true
+		}
+	}
+	return false
+}
+
+func blueActionScore(details map[string]CardEval, text string, state *StateSnapshot) int {
+	stage := "mid"
+	if state != nil {
+		stage = gameStage(state)
+	}
+	score := 45
+	drawAction := false
+	terraformingAction := false
+	for _, d := range details {
+		cardText := normalizeText(d.Name + " " + d.Desc)
+		if containsAny(cardText, "draw", "card into your hand") {
+			drawAction = true
+			if stage == "late" {
+				score += 20
+			} else {
+				score += 75
+			}
+		}
+		if hasTerraformingText(cardText) {
+			terraformingAction = true
+			score += 55
+		}
+		if containsAny(cardText, "add 1 animal", "add an animal", "add 1 microbe", "add a microbe", "add 1 floater", "add a floater") {
+			score += 70
+		}
+		if containsAny(cardText, "gain", "production", "raise", "ocean", "greenery", "temperature", "oxygen") {
+			score += 35
+		}
+	}
+	if containsAny(text, "do nothing", "skip") {
+		score -= 120
+	}
+	if pressure := terraformingPressure(state); pressure > 0 && drawAction && !terraformingAction {
+		score -= pressure / 2
+	}
+	return score
+}
+
+func paymentQualityScore(a BotAction, state *StateSnapshot, card CardEval) int {
+	p := findMap(a.Response, "payment")
+	if p == nil {
+		return 0
+	}
+	score := 0
+	mc := num(p["megacredits"])
+	steel := num(p["steel"])
+	titanium := num(p["titanium"])
+	heat := num(p["heat"])
+	plants := num(p["plants"])
+	score -= mc
+	score += steel * 4
+	score += titanium * 5
+	if state != nil {
+		if plants > 0 && state.My.Plants >= 7 {
+			score -= plants * 35
+		} else {
+			score += plants * 2
+		}
+		if heat > 0 && state.My.Heat >= 8 {
+			score -= heat * 12
+		} else {
+			score += heat
+		}
+	}
+	if cardHasTag(card, "building") {
+		score += steel * 2
+	}
+	if cardHasTag(card, "space") {
+		score += titanium * 2
+	}
+	return score
+}
+
+func placementScore(a BotAction, state *StateSnapshot) int {
+	id := findString(a.Response, "spaceId")
+	if id == "" || state == nil {
+		return 0
+	}
+	space := state.Board.Space(id)
+	if space == nil {
+		return 0
+	}
+	kind := placementKind(a)
+	score := 15
+	if kind != "city" {
+		score += spaceBonusScore(space, kind, state)
+		score += space.AdjacentOceans * 18
+	}
+	switch kind {
+	case "greenery":
+		score += space.AdjacentMyCities * 150
+		score += space.AdjacentMyGreeneries * 25
+		score += space.AdjacentOceans * 12
+		score -= space.AdjacentOpponentCities * 95
+		if space.AdjacentMyCities == 0 && space.AdjacentOpponentCities > 0 {
+			score -= 90
+		}
+	case "city":
+		score += cityPlacementScore(space, state)
+		if state.My.Cities == 0 {
+			score += 45
+		}
+	case "ocean":
+		score += space.AdjacentOceans * 22
+		score += terraformingPressure(state) / 4
+	case "volcanic":
+		score += space.AdjacentOpponentGreeneries * 20
+	default:
+		score += space.AdjacentMyCities*70 + space.AdjacentMyGreeneries*35
+		score -= space.AdjacentOpponentCities * 45
+	}
+	return score
+}
+
+func actionPlacesCity(a BotAction, card string, details map[string]CardEval) bool {
+	cardLower := strings.TrimSuffix(strings.ToLower(card), ":sp")
+	if cardLower == "city" {
+		return true
+	}
+	detail := details[card]
+	text := normalizeText(card + " " + detail.Name + " " + detail.Desc + " " + strings.Join(a.Titles, " ") + " " + pretty(a.Response))
+	return strings.Contains(text, "city tile") || strings.Contains(text, "capital tile") || strings.Contains(text, "place a city")
+}
+
+func bestCitySiteSummary(state *StateSnapshot) string {
+	site, ok := bestCitySite(state)
+	if !ok {
+		return "bestCitySite=none"
+	}
+	space := site.Space
+	parts := []string{
+		fmt.Sprintf("bestCitySite=%s@%d,%d", space.ID, space.X, space.Y),
+		fmt.Sprintf("cityVPNow=%d", site.CurrentVP),
+		fmt.Sprintf("futureGreen=%d", site.FutureGreenery),
+		fmt.Sprintf("citySiteScore=%d", site.Score),
+	}
+	if len(space.Bonus) > 0 {
+		parts = append(parts, "bonus="+strings.Join(space.Bonus, "+"))
+	}
+	return strings.Join(parts, " ")
+}
+
+func bestCitySite(state *StateSnapshot) (CitySiteEstimate, bool) {
+	if state == nil || len(state.Board.Spaces) == 0 {
+		return CitySiteEstimate{}, false
+	}
+	var best CitySiteEstimate
+	found := false
+	for _, space := range orderedBoardSpaces(state.Board.Spaces) {
+		if !standardCityCandidate(space) {
+			continue
+		}
+		estimate := CitySiteEstimate{
+			Space:          space,
+			Score:          cityPlacementScore(space, state),
+			CurrentVP:      cityCurrentVP(space),
+			FutureGreenery: cityFutureGreeneryPotentialOnBoard(state.Board, space),
+		}
+		if !found ||
+			estimate.Score > best.Score ||
+			(estimate.Score == best.Score && estimate.CurrentVP > best.CurrentVP) ||
+			(estimate.Score == best.Score && estimate.CurrentVP == best.CurrentVP && estimate.FutureGreenery > best.FutureGreenery) {
+			best = estimate
+			found = true
+		}
+	}
+	return best, found
+}
+
+func standardCityCandidate(space *BoardSpace) bool {
+	if space == nil || space.TileType != "" {
+		return false
+	}
+	if space.SpaceType != "" && space.SpaceType != "land" {
+		return false
+	}
+	return space.AdjacentMyCities+space.AdjacentOpponentCities == 0
+}
+
+func cityCurrentVP(space *BoardSpace) int {
+	if space == nil {
+		return 0
+	}
+	return space.AdjacentMyGreeneries + space.AdjacentOpponentGreeneries
+}
+
+func cityFutureGreeneryPotential(space *BoardSpace) int {
+	if space == nil {
+		return 0
+	}
+	return maxInt(0, space.AdjacentEmpty)
+}
+
+func cityFutureGreeneryPotentialOnBoard(board BoardAnalysis, space *BoardSpace) int {
+	if space == nil || len(space.Adjacent) == 0 {
+		return cityFutureGreeneryPotential(space)
+	}
+	count := 0
+	for _, id := range space.Adjacent {
+		if standardGreeneryCandidate(board.Space(id)) {
+			count++
+		}
+	}
+	return count
+}
+
+func standardGreeneryCandidate(space *BoardSpace) bool {
+	if space == nil || space.TileType != "" {
+		return false
+	}
+	return space.SpaceType == "" || space.SpaceType == "land"
+}
+
+func cityPlacementScore(space *BoardSpace, state *StateSnapshot) int {
+	if space == nil {
+		return 0
+	}
+	stage := "mid"
+	if state != nil {
+		stage = gameStage(state)
+	}
+	currentVP := cityCurrentVP(space)
+	futureGreenery := cityFutureGreeneryPotential(space)
+	if state != nil {
+		futureGreenery = cityFutureGreeneryPotentialOnBoard(state.Board, space)
+	}
+	futureWeight := 22
+	if stage == "early" {
+		futureWeight = 26
+	} else if stage == "late" {
+		futureWeight = 14
+	}
+	score := currentVP*90 + minInt(futureGreenery, 4)*futureWeight + space.AdjacentOceans*12 + spaceBonusScore(space, "city", state)
+	if currentVP >= 2 {
+		score += 35
+	}
+	if currentVP >= 3 {
+		score += 30
+	}
+	if currentVP == 0 {
+		score -= 35
+	}
+	return score
+}
+
+func cityProjectPlacementScore(state *StateSnapshot) int {
+	site, ok := bestCitySite(state)
+	if !ok {
+		return -60
+	}
+	score := 25 + site.Score/2
+	if gameStage(state) == "late" {
+		score += site.CurrentVP * 20
+	}
+	return score
+}
+
+func spaceBonusScore(space *BoardSpace, kind string, state *StateSnapshot) int {
+	score := 0
+	for _, bonus := range space.Bonus {
+		switch bonus {
+		case "card":
+			score += 42
+		case "plant":
+			score += 28
+		case "steel":
+			score += 18
+		case "titanium":
+			score += 24
+		case "heat":
+			score += 12
+		case "mc":
+			score += 10
+		case "energy", "energy-production":
+			if kind == "city" || (state != nil && state.My.EnergyProd <= 0) {
+				score += 28
+			} else {
+				score += 12
+			}
+		case "ocean":
+			if state != nil && remainingOceanSteps(state) > 0 {
+				score += 75 + terraformingPressure(state)/3
+			} else {
+				score += 20
+			}
+		case "temperature", "asteroid":
+			if state != nil && remainingTemperatureSteps(state) > 0 {
+				score += 70 + terraformingPressure(state)/3
+			} else {
+				score += 18
+			}
+		case "animal", "microbe", "science", "data", "delegate", "colony":
+			score += 14
+		}
+	}
+	return score
+}
+
+func selectedCardNames(a BotAction) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	if card := findString(a.Response, "card"); card != "" {
+		seen[card] = true
+		out = append(out, card)
+	}
+	for _, card := range findCards(a.Response) {
+		if !seen[card] {
+			seen[card] = true
+			out = append(out, card)
+		}
+	}
+	return out
+}
+
+func cardDetailsByName(titles []string) map[string]CardEval {
+	out := map[string]CardEval{}
+	for _, title := range titles {
+		if detail, ok := parseCardEval(title); ok {
+			out[detail.Name] = detail
+		}
+	}
+	return out
+}
+
+func parseCardEval(title string) (CardEval, bool) {
+	if !strings.HasPrefix(title, "card ") {
+		return CardEval{}, false
+	}
+	body := strings.TrimPrefix(title, "card ")
+	idx := strings.Index(body, ": type=")
+	if idx < 0 {
+		name := strings.TrimSpace(body)
+		return CardEval{Name: name}, name != ""
+	}
+	detail := CardEval{Name: strings.TrimSpace(body[:idx])}
+	rest := body[idx+2:]
+	detail.Type = strings.ToLower(fieldToken(rest, "type"))
+	detail.Cost = atoiDefault(fieldToken(rest, "cost"), 0)
+	if tags := fieldToken(rest, "tags"); tags != "" {
+		detail.Tags = strings.Split(tags, ",")
+	}
+	vp := fieldToken(rest, "vp")
+	if vp == "special" {
+		detail.SpecialVP = true
+	} else if vp != "" {
+		n, err := strconv.Atoi(vp)
+		if err != nil {
+			detail.SpecialVP = true
+		} else {
+			detail.VP = n
+		}
+	}
+	detail.Action = strings.Contains(rest, " action=yes")
+	if descIdx := strings.Index(rest, " desc="); descIdx >= 0 {
+		detail.Desc = rest[descIdx+len(" desc="):]
+	}
+	return detail, detail.Name != ""
+}
+
+func fieldToken(s string, key string) string {
+	marker := key + "="
+	idx := strings.Index(s, marker)
+	if idx < 0 {
+		return ""
+	}
+	start := idx + len(marker)
+	end := strings.IndexByte(s[start:], ' ')
+	if end < 0 {
+		return s[start:]
+	}
+	return s[start : start+end]
+}
+
+func isProjectCardType(t string) bool {
+	switch strings.ToLower(t) {
+	case "active", "automated", "event":
+		return true
+	default:
+		return false
+	}
+}
+
+func isStandardProject(card string) bool {
+	switch strings.ToLower(card) {
+	case "city", "greenery", "aquifer", "city:sp", "greenery:sp", "aquifer:sp", "asteroid:sp", "power plant:sp", "sell patents:sp":
+		return true
+	default:
+		return strings.HasSuffix(strings.ToLower(card), ":sp")
+	}
+}
+
+func cardHasTag(card CardEval, tag string) bool {
+	for _, t := range card.Tags {
+		if strings.EqualFold(strings.TrimSpace(t), tag) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDistantRequirement(text string, state *StateSnapshot) bool {
+	if !strings.Contains(text, "requires") || state == nil || gameStage(state) != "early" {
+		return false
+	}
+	return containsAny(text,
+		"12% oxygen", "13% oxygen", "14% oxygen", "9% oxygen", "10% oxygen", "11% oxygen",
+		"5 ocean", "6 ocean", "7 ocean", "8 ocean", "3 science", "4 science", "5 science")
+}
+
+func isPureVP(text string, card CardEval) bool {
+	if card.VP <= 0 && !card.SpecialVP {
+		return false
+	}
+	return !containsAny(text, "production", "raise", "increase temperature", "oxygen", "ocean", "greenery", "draw", "discount", "gain", "add 1")
+}
+
+func normalizeText(s string) string {
+	s = strings.ToLower(s)
+	s = strings.ReplaceAll(s, "m\u20ac", "mc")
+	s = strings.ReplaceAll(s, "\u20ac", "c")
+	return s
+}
+
+func containsAny(s string, needles ...string) bool {
+	for _, needle := range needles {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasTerraformingText(text string) bool {
+	return containsAny(text,
+		"raise temperature", "increase temperature", "temperature 1 step", "temperature 2 steps",
+		"raise oxygen", "increase oxygen", "oxygen 1 step", "place a greenery", "greenery tile",
+		"ocean tile", "place an ocean", "add ocean", "terraforming rating", "raise your tr", "tr 1 step")
+}
+
+func hasEngineText(text string) bool {
+	return containsAny(text,
+		"mc production", "megacredit production", "credits production", "steel production", "titanium production",
+		"plant production", "heat production", "energy production", "draw", "card into your hand",
+		"cards into your hand", "discount", "cards cost", "less to play")
+}
+
+func atoiDefault(s string, d int) int {
+	if s == "" {
+		return d
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return d
+	}
+	return n
 }
 
 func findMap(v any, key string) map[string]any {
@@ -583,8 +2875,14 @@ func priority(a BotAction) int {
 	if strings.Contains(text, "sell patents") {
 		return 900
 	}
+	if strings.Contains(text, `"type":"initialcards"`) {
+		return 5
+	}
 	if strings.Contains(text, "milestone") {
 		return 10
+	}
+	if strings.Contains(text, `"type":"card"`) && cardChoicePrompt(text) {
+		return 15
 	}
 	if strings.Contains(text, `"type":"projectcard"`) {
 		card := strings.ToLower(findString(a.Response, "card"))
@@ -615,6 +2913,18 @@ func priority(a BotAction) int {
 		return 800
 	}
 	return 100
+}
+
+func cardChoicePrompt(text string) bool {
+	for _, needle := range []string{
+		"select corporation", "select prelude", "select project cards", "select project card",
+		"draft", "research", "buy cards", "choose cards", "keep",
+	} {
+		if strings.Contains(text, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func findString(v any, key string) string {
@@ -662,22 +2972,125 @@ func findCards(v any) []string {
 	walk(v)
 	return out
 }
-func parseChoice(s string) (int, string, error) {
+
+func aiResponseJSON(s string) ([]byte, error) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return nil, fmt.Errorf("empty response")
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		return []byte(trimmed), nil
+	}
+	start := strings.IndexByte(trimmed, '{')
+	end := strings.LastIndexByte(trimmed, '}')
+	if start < 0 || end < start {
+		return nil, fmt.Errorf("response does not contain a JSON object")
+	}
+	return []byte(trimmed[start : end+1]), nil
+}
+func parseChoice(s string) (int, string, string, error) {
 	var obj struct {
 		Choice int    `json:"choice"`
 		Reason string `json:"reason"`
+		Note   string `json:"note"`
 	}
-	if json.Unmarshal([]byte(s), &obj) == nil {
-		return obj.Choice, obj.Reason, nil
+	body, err := aiResponseJSON(s)
+	if err != nil {
+		return 0, "", "", fmt.Errorf("choice response is not valid JSON: %w", err)
 	}
-	re := regexp.MustCompile(`\d+`)
-	m := re.FindString(s)
-	if m == "" {
-		return 0, "", fmt.Errorf("no choice in %q", s)
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return 0, "", "", fmt.Errorf("choice response is not valid JSON: %w", err)
 	}
-	idx, err := strconv.Atoi(m)
-	return idx, "parsed from non-JSON response", err
+	if strings.TrimSpace(obj.Reason) == "" {
+		obj.Reason = "AI provided no reason."
+	}
+	return obj.Choice, obj.Reason, obj.Note, nil
 }
+
+func parseInitialCardChoice(s string, groups []InitialCardGroup) ([][]int, string, string, error) {
+	var obj struct {
+		Selections [][]int `json:"selections"`
+		Reason     string  `json:"reason"`
+		Note       string  `json:"note"`
+	}
+	body, err := aiResponseJSON(s)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("initial card response is not valid JSON: %w", err)
+	}
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return nil, "", "", fmt.Errorf("initial card response is not valid JSON: %w", err)
+	}
+	if strings.TrimSpace(obj.Reason) == "" {
+		obj.Reason = "AI provided no reason."
+	}
+	if len(obj.Selections) != len(groups) {
+		return nil, "", "", fmt.Errorf("initial card response has %d groups, expected %d", len(obj.Selections), len(groups))
+	}
+	for groupIdx, selected := range obj.Selections {
+		group := groups[groupIdx]
+		if len(selected) < group.Min || len(selected) > group.Max {
+			return nil, "", "", fmt.Errorf("group %d selected %d cards, expected %d-%d", groupIdx, len(selected), group.Min, group.Max)
+		}
+		seen := map[int]bool{}
+		for _, idx := range selected {
+			if idx < 0 || idx >= len(group.Cards) {
+				return nil, "", "", fmt.Errorf("group %d selected card index %d out of range 0-%d", groupIdx, idx, len(group.Cards)-1)
+			}
+			if seen[idx] {
+				return nil, "", "", fmt.Errorf("group %d selected card index %d more than once", groupIdx, idx)
+			}
+			seen[idx] = true
+		}
+	}
+	return obj.Selections, obj.Reason, obj.Note, nil
+}
+
+func parseCardSelection(s string, group InitialCardGroup) ([]int, string, string, error) {
+	var obj struct {
+		Selected []int  `json:"selected"`
+		Reason   string `json:"reason"`
+		Note     string `json:"note"`
+	}
+	body, err := aiResponseJSON(s)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("card selection response is not valid JSON: %w", err)
+	}
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return nil, "", "", fmt.Errorf("card selection response is not valid JSON: %w", err)
+	}
+	if strings.TrimSpace(obj.Reason) == "" {
+		obj.Reason = "AI provided no reason."
+	}
+	if len(obj.Selected) < group.Min || len(obj.Selected) > group.Max {
+		return nil, "", "", fmt.Errorf("selected %d cards, expected %d-%d", len(obj.Selected), group.Min, group.Max)
+	}
+	seen := map[int]bool{}
+	for _, idx := range obj.Selected {
+		if idx < 0 || idx >= len(group.Cards) {
+			return nil, "", "", fmt.Errorf("selected card index %d out of range 0-%d", idx, len(group.Cards)-1)
+		}
+		if seen[idx] {
+			return nil, "", "", fmt.Errorf("selected card index %d more than once", idx)
+		}
+		seen[idx] = true
+	}
+	return obj.Selected, obj.Reason, obj.Note, nil
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s

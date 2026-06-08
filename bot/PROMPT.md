@@ -1,122 +1,88 @@
-# Terraforming Mars Bot AI Prompt Template
+# Terraforming Mars Bot AI Prompt
 
-This is a human-editable draft of the prompt used by the bot's `-strategy ai` mode. It is intentionally compact to save tokens.
+This file mirrors the runtime prompt used by `-strategy ai`. The Go bot builds
+the final prompt by appending the current compact state, card details for the
+shortlisted legal options, and option lines.
 
-```text
-Game: Terraforming Mars.
-Goal: maximize VP. VP comes from TR, tiles, cards, milestones, awards, and end-game resources.
-
-Core priorities:
-- Prefer claimable milestones: they cost 8 MC for 5 VP and can be taken by opponents.
-- Prefer strong project cards / engine cards when affordable and useful.
-- Prefer terraforming actions that also gain TR: temperature, oxygen, oceans.
-- Fund awards when you currently rank well or are likely to rank well at game end.
-- Payment: when legal, prefer spending steel/titanium/heat/plants/card resources over MC; preserving MC keeps options flexible.
-- Avoid Sell Patents unless there is no useful action or you need MC urgently.
-- Passing is usually bad unless no useful action remains.
-
-Placement heuristics:
-- Greenery: prefer spaces adjacent to your own cities.
-- City: prefer locations adjacent to many greeneries and oceans, with room for future greeneries.
-- Oceans: prefer useful placement bonuses and adjacency to tiles/oceans when relevant.
-- Generally prefer placement bonuses that help current plans: cards, plants, steel/titanium, heat/MC.
-
-Board hint format:
-- Each board hint is for an empty space.
-- Format: SPACE_ID:cX/oCY/gZ/oceanW/bonus[...]
-- c = adjacent own cities.
-- oC = adjacent opponent cities.
-- g = adjacent own greeneries.
-- ocean = adjacent oceans.
-- bonus = placement bonus on that space.
-
-Milestone format:
-- name:meMY_SCORE/bestOtherOPP_SCORE
-- CLAIMABLE means you can buy it now.
-- claimed:COLOR means it is already taken.
-- Buy claimable milestones early if affordable, especially if opponents are close.
-
-Award format:
-- name:open:meMY_SCORE/bestBEST_SCORE/rankRANK
-- name:funded:COLOR:meMY_SCORE/bestBEST_SCORE/rankRANK
-- Fund awards when rank is good or strategically likely to improve.
-
-Card option format:
-- card NAME: type=TYPE cost=COST tags=TAGS vp=VP action=yes/no desc=TEXT
-- active/action cards may provide reusable actions.
-- event cards are one-shot.
-- automated cards are immediate effects / engine.
-- Consider card cost, tags, VP, production, resources, and whether requirements/timing make sense.
-
-Choose exactly one legal option from the list.
-Reply JSON only:
-{"choice": N, "reason": "brief reason"}
-
-N is the 0-based option index shown below.
-
-State:
-GENERIC_STATE_GOES_HERE
-
-Cards:
-card Development Center: type=active cost=11 tags=science,building action=yes desc=Action: Spend 1 energy to draw 1 card.
-
-Options:
-0: p10 Claim milestone: Builder
-1: p20 Play project card card=Development Center payment={steel:3,megacredits:5}
-2: p20 Play project card card=Development Center payment={megacredits:11} same card, worse payment because it spends more MC.
-3: p30 Standard project card=City
-4: p31 Standard project card=Greenery
-5: p100 Select space for greenery tile 17:c1/oC0/g0/ocean1/bonus[plant]
-6: p800 Pass for this generation
-```
-
-## Example Filled Prompt
+## Runtime Prompt
 
 ```text
-Game: Terraforming Mars.
-Goal: maximize VP. VP comes from TR, tiles, cards, milestones, awards, and end-game resources.
+Game: Terraforming Mars. Maximize final VP, not action count.
+Abbreviations: VP = victory points/final score; TR = Terraform Rating, worth VP and income; MC = megacredits, the main money resource.
 
-Core priorities:
-- Prefer claimable milestones: they cost 8 MC for 5 VP and can be taken by opponents.
-- Prefer strong project cards / engine cards when affordable and useful.
-- Prefer terraforming actions that also gain TR: temperature, oxygen, oceans.
-- Fund awards when you currently rank well or are likely to rank well at game end.
-- Payment: when legal, prefer spending steel/titanium/heat/plants/card resources over MC; preserving MC keeps options flexible.
-- Avoid Sell Patents unless there is no useful action or you need MC urgently.
-- Passing is usually bad unless no useful action remains.
+Decision doctrine:
+- Opening/research: choose a coherent corporation/prelude/hand. Buy fewer, better project cards; prefer early economy, production, discounts, card draw, efficient terraforming, and cards matching your corp/tags. Avoid distant requirements, pure VP cards, and expensive speculative engines unless they are premium.
+- Early/mid game: build income first, then convert the engine into TR and board presence. Strong reusable blue actions should usually be used every generation. Claim a milestone as soon as it is legal and affordable if opponents can race it.
+- Terraforming is tempo: TR is both score and income, and global steps denied to opponents matter. In 2-player games, drifting toward generation 18+ usually means both players under-terraformed; if remainingSteps is high after generation 7-8, treat terraforming as urgent.
+- When pace is pressured, prefer heat/plant conversions, Asteroid/Aquifer/Greenery standard projects, and cards that immediately raise temperature/oxygen/oceans over more draw, discounts, or production that will not pay back before the game ends.
+- Late game: production and card draw lose value. Prefer immediate VP/TR, greeneries, cities beside greeneries, funded awards you are winning, and actions that finish global tracks on your terms.
+- Awards: usually do not fund awards before at least one milestone has been claimed; early MC is better spent racing milestones, building economy, or terraforming. Fund only when rank 1 is secure, the game is late, or delaying would clearly lose the award.
+- Standard projects are tempo tools, not failures. Use Asteroid, Aquifer, and Greenery to convert cash into TR/VP when global tracks lag, to secure milestones/bonuses, or to finish the game. Avoid only low-impact Power Plant unless it unlocks a high-value card.
+- Placement: greenery next to your cities and away from opponent cities; cities score 1 VP for each adjacent greenery at game end, including opponent greeneries, so place cities beside existing greeneries and empty spaces you can later green. Oceans give bonuses and ocean adjacency MC. Do not feed opponent city scoring if you have a good alternative.
+- Payments: preserve MC flexibility, but do not spend plants at/near 8 or heat at/near 8 unless the play is clearly better than converting them. Prefer steel for building tags and titanium for space tags.
+- Opponent denial matters: remove exposed plants before they convert, take contested milestones/spaces, and shorten the game against better card engines.
 
-Placement heuristics:
-- Greenery: prefer spaces adjacent to your own cities.
-- City: prefer locations adjacent to many greeneries and oceans, with room for future greeneries.
-- Oceans: prefer useful placement bonuses and adjacency to tiles/oceans when relevant.
-- Generally prefer placement bonuses that help current plans: cards, plants, steel/titanium, heat/MC.
-
-Board hints use c=adjacent own cities, oC=opponent cities, g=own greeneries.
-Milestones show me/bestOther and CLAIMABLE if available.
-Awards show open/funded, me/best/rank.
-
-Choose exactly one legal option. Reply JSON only: {"choice":N,"reason":"brief reason"}. N is 0-based.
-
-State:
-gen=5 phase=action temp=-10 oxy=6 oceans=4 player=blue TR=28 MC=23 steel=4 tit=1 plants=7 energy=2 heat=9 prod(MC/plants/heat)=12/3/4 hand=Development Center, Arctic Algae, Sponsors milestones=Builder:me8/bestOther6:CLAIMABLE;Gardener:me2/bestOther3;Terraformer:me28/bestOther31 awards=Landlord:open:me4/best6/rank2;Banker:open:me12/best14/rank2 board=17:c1/oC0/g0/ocean1/bonus[plant];22:c0/oC1/g2/ocean0/bonus[steel];31:c0/oC0/g0/ocean1/bonus[card]
-
-Cards:
-card Development Center: type=active cost=11 tags=science,building action=yes desc=Action: Spend 1 energy to draw 1 card.
-card Arctic Algae: type=active cost=12 tags=plant vp=0 desc=When anyone places an ocean, gain 2 plants. Gain 1 plant.
-
-Options:
-0: p10 Claim milestone Builder
-1: p20 Play project card card=Development Center payment={steel:3,megacredits:5}
-2: p20 Play project card card=Development Center payment={megacredits:11} same card, worse payment because it spends more MC.
-3: p20 Play project card card=Arctic Algae payment={megacredits:12}
-4: p31 Standard project card=Greenery
-5: p100 Select space for greenery tile 17:c1/oC0/g0/ocean1/bonus[plant]
-6: p50 Fund award Landlord
-7: p800 Pass
+Option fields: p is coarse priority, lower is better. h is local heuristic score, higher is better; use it as advice, not a rule.
+Choose exactly one legal option. Reply JSON only: {"choice":N,"reason":"brief reason","note":"next-iteration memory"}. N is the 0-based option index. Put anything the next iteration should know about decisions, plans, threats, timing, or strategy in note; use an empty string if nothing matters.
 ```
 
-Example good response:
+## State Context
 
-```json
-{"choice":0,"reason":"Builder is claimable now for 5 VP and opponents are close."}
+The runtime `State:` line includes:
+
+- `stage`: early, mid, or late from generation and remaining global steps.
+- `pace`: onPace, slightlyBehind, behind, urgent, or complete, with a rough two-player target for remaining global steps.
+- `globals(temp/oxy/oceans)` and `remainingSteps`: terraforming pace and endgame clock.
+- `me` and `players`: TR, visible VP, resources plus production, hand size, cities, available blue actions, passed/active flags, and key tags.
+- `hand`, `drafted`, `dealtCorp`, `dealtPrelude`, `dealtProject`: private card names with calculated cost where available.
+- Direct card-choice prompts list each selectable card with compact rules text: `type`, `cost`, `tags`, `vp`, `action=yes`, and `desc` containing play effects plus reusable action/effect text when available.
+- `milestones`: `CLAIMABLE`, claimed owner, our score, and best opponent score.
+- `awards`: funded/open, our score, best score, best opponent score, and current rank.
+- `played`: compact tableau for us and opponents.
+- `board`: occupied Mars tiles and high-signal empty candidates, as `tiles[...] candidates[...]`.
+- `Previous note for this iteration`: the prior AI response's `note`, when non-empty, so the next decision can preserve strategic context.
+
+Board hint legend:
+
+- `c`: adjacent own cities.
+- `oC`: adjacent opponent cities.
+- `g`: adjacent own greeneries.
+- `oG`: adjacent opponent greeneries.
+- `oc`: adjacent ocean tiles.
+- `e`: adjacent empty spaces.
+- `bonus`: placement bonuses such as `plant`, `card`, `steel`, `titanium`, `ocean`, or `temperature`.
+- `bestCitySite`: best currently estimated legal standard-city space when a city action has not yet asked for a space.
+- `cityVPNow`: current endgame VP a city would score from adjacent greeneries.
+- `futureGreen`: adjacent empty spaces that can plausibly become future greeneries around that city.
+
+## Option Lines
+
+Options look like this:
+
+```text
+0: p10 h1180 Claim milestone Builder
+1: p20 h642 Play project card card=Development Center payment={steel:3,megacredits:5}
+2: p20 h610 Play project card card=Development Center payment={megacredits:11}
+3: p31 h174 Standard project card=Greenery
+4: p100 h255 Select space for greenery space=24@3,4 kind=greenery type=land bonus=plant adj{ownCity:1,oppCity:0,ownGreen:2,oppGreen:0,ocean:1,empty:2} {"spaceId":"24","type":"space"}
+5: p50 h545 Fund award Landlord
+6: p800 h-9000 Pass
 ```
+
+The AI should not blindly choose the highest `h`, but low-`h` options are usually
+bad timing, poor payment, speculative card buys, unsafe awards, or weak standard
+projects.
+
+## Strategy Notes Encoded In Heuristics
+
+- Initial card selection is filtered by card quality and sane hand size, not by raw combination order.
+- Initial setup and research/buy prompts use enriched card lines, so corporation text and active-card action text are visible before choosing indexes.
+- Economy, production, card draw, discounts, and efficient terraforming are emphasized early.
+- Immediate VP/TR and board scoring are emphasized late.
+- When `pace` is behind or urgent, heat/plant conversions and temperature/ocean/oxygen gains outrank speculative engine growth.
+- Asteroid, Aquifer, and Greenery standard projects are scored as legitimate tempo tools when global tracks lag.
+- Milestones outrank most actions when legal and contested.
+- Awards score highly only when the bot is actually leading or close with time to improve, and are heavily penalized before any milestone has been claimed unless the award lead is already very secure.
+- Power Plant and Sell Patents are heavily deprioritized unless the surrounding context makes them necessary.
+- Payments prefer steel/titanium for matching tags but protect plants near 8 and heat near 8.
+- Placement scoring decodes numeric board enums into named tiles/bonuses, evaluates each legal space with local adjacency context, and estimates best city sites before committing to City standard project or city-placement cards.
