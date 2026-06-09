@@ -15,6 +15,9 @@ import {statusCode} from '../../common/http/statusCode';
 import {InputError} from '../inputs/InputError';
 import {isIProjectCard} from '../cards/IProjectCard';
 import {AppErrorResponse, INVALID_RUN_ID} from '../../common/app/AppErrorId';
+import {PlayerInputModel} from '../../common/models/PlayerInputModel';
+import {CardName} from '../../common/cards/CardName';
+import {CardModel} from '../../common/models/CardModel';
 
 export class PlayerInput extends Handler {
   public static readonly INSTANCE = new PlayerInput();
@@ -102,6 +105,9 @@ export class PlayerInput extends Handler {
           if (this.isWaitingForUndo(player, entity)) {
             await this.performUndo(req, res, ctx, player);
           } else {
+            if (isBotDecision(req)) {
+              logBotDecision(player, player.getWaitingFor()?.toModel(player), entity);
+            }
             player.process(entity);
             responses.writeJson(res, ctx, Server.getPlayerModel(player));
           }
@@ -139,3 +145,67 @@ function validateRunId(entity: any) {
   delete entity.runId;
 }
 
+function isBotDecision(req: Request): boolean {
+  return req.headers['x-tm-bot-decision'] === '1';
+}
+
+function logBotDecision(player: IPlayer, input: PlayerInputModel | undefined, response: InputResponse | undefined): void {
+  if (input === undefined || response === undefined) {
+    return;
+  }
+  switch (input.type) {
+  case 'initialCards':
+    if (response.type !== 'initialCards') {
+      return;
+    }
+    input.options.forEach((option, index) => logBotDecision(player, option, response.responses[index]));
+    return;
+  case 'and':
+    if (response.type !== 'and') {
+      return;
+    }
+    input.options.forEach((option, index) => logBotDecision(player, option, response.responses[index]));
+    return;
+  case 'or':
+    if (response.type !== 'or') {
+      return;
+    }
+    logBotDecision(player, input.options[response.index], response.response);
+    return;
+  case 'card':
+    if (response.type !== 'card') {
+      return;
+    }
+    logBotCardSelection(player, promptLabel(input.title), input.cards, response.cards);
+    return;
+  case 'projectCard':
+    if (response.type !== 'projectCard') {
+      return;
+    }
+    logBotCardSelection(player, promptLabel(input.title), input.cards, [response.card]);
+    return;
+  default:
+    return;
+  }
+}
+
+function logBotCardSelection(player: IPlayer, label: string, offeredCards: ReadonlyArray<CardModel>, pickedCards: ReadonlyArray<CardName>): void {
+  const offered = offeredCards.map((card) => card.name);
+  if (offered.length === 0) {
+    return;
+  }
+  if (pickedCards.length === 0) {
+    player.game.log('${0} was offered ${1} for ${2} and picked no cards', (b) =>
+      b.player(player).cardNames(offered).rawString(label));
+    return;
+  }
+  player.game.log('${0} was offered ${1} for ${2} and picked ${3}', (b) =>
+    b.player(player).cardNames(offered).rawString(label).cardNames(pickedCards));
+}
+
+function promptLabel(title: PlayerInputModel['title']): string {
+  if (typeof title === 'string') {
+    return title;
+  }
+  return title.message;
+}

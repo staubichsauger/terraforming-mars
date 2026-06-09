@@ -3997,7 +3997,13 @@ func getenv(k, d string) string {
 func (b *Bot) Post(resp map[string]any) error {
 	body, _ := json.Marshal(resp)
 	u := fmt.Sprintf("%s/player/input?id=%s", b.baseURL, url.QueryEscape(b.playerID))
-	res, err := b.client.Post(u, "application/json", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, u, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-TM-Bot-Decision", "1")
+	res, err := b.client.Do(req)
 	if err != nil {
 		return err
 	}
