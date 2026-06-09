@@ -489,6 +489,9 @@ func chooseCardIndexesPriority(group InitialCardGroup, state *StateSnapshot) []i
 	if isSellPatentsSelection(group) {
 		return chooseSellPatentIndexesPriority(group, state)
 	}
+	if isDiscardSelection(group) {
+		return chooseDiscardIndexesPriority(group, state)
+	}
 	type rankedCard struct {
 		idx   int
 		score int
@@ -574,6 +577,63 @@ func chooseCardIndexesPriority(group InitialCardGroup, state *StateSnapshot) []i
 func isSellPatentsSelection(group InitialCardGroup) bool {
 	title := strings.ToLower(group.Title)
 	return strings.Contains(title, "sell patents")
+}
+
+func isDiscardSelection(group InitialCardGroup) bool {
+	title := strings.ToLower(group.Title)
+	return strings.Contains(title, "discard") && !strings.Contains(title, "sell patents")
+}
+
+func isDiscardPromptText(text string) bool {
+	return strings.Contains(text, "discard") && !strings.Contains(text, "sell patents")
+}
+
+func chooseDiscardIndexesPriority(group InitialCardGroup, state *StateSnapshot) []int {
+	type rankedCard struct {
+		idx   int
+		score int
+	}
+	ranked := make([]rankedCard, 0, len(group.Cards))
+	for idx, card := range group.Cards {
+		detail, ok := parseCardEval("card " + card.Detail)
+		if !ok {
+			detail = CardEval{Name: card.Name, Cost: card.Cost}
+		}
+		if detail.Name == "" {
+			detail.Name = card.Name
+		}
+		if detail.Cost == 0 {
+			detail.Cost = card.Cost
+		}
+		ranked = append(ranked, rankedCard{idx: idx, score: discardCandidateScore(detail, state)})
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].score != ranked[j].score {
+			return ranked[i].score > ranked[j].score
+		}
+		return ranked[i].idx < ranked[j].idx
+	})
+	threshold := 95 - minInt(handSizePressure(state)*3, 30)
+	selected := []int{}
+	for _, item := range ranked {
+		if len(selected) >= group.Max {
+			break
+		}
+		if len(selected) >= group.Min && item.score < threshold {
+			continue
+		}
+		selected = append(selected, item.idx)
+	}
+	for _, item := range ranked {
+		if len(selected) >= group.Min {
+			break
+		}
+		if !containsInt(selected, item.idx) {
+			selected = append(selected, item.idx)
+		}
+	}
+	sort.Ints(selected)
+	return selected
 }
 
 func chooseSellPatentIndexesPriority(group InitialCardGroup, state *StateSnapshot) []int {
@@ -776,6 +836,9 @@ func deterministicActionScore(a BotAction, state *StateSnapshot) int {
 	text := normalizeText(pretty(a.Response) + " " + strings.Join(a.Titles, " "))
 	if strings.Contains(text, "sell patents") {
 		p = 70
+	}
+	if strings.Contains(text, "pass") {
+		return s
 	}
 	if (p >= 800 && !strings.Contains(text, "sell patents")) || s <= -5000 {
 		return -100000 + s - p
@@ -2346,7 +2409,13 @@ func strategicScore(a BotAction, state *StateSnapshot) int {
 	if strings.Contains(text, `"type":"initialcards"`) {
 		return cardSelectionScore(a, state, details, true)
 	}
+	if strings.Contains(text, `"type":"player"`) && !strings.Contains(text, `"type":"projectcard"`) && !strings.Contains(text, `"type":"card"`) {
+		return playerTargetScore(a, state)
+	}
 	if strings.Contains(text, `"type":"card"`) && cardChoicePrompt(text) {
+		if isDiscardPromptText(text) {
+			return discardSelectionScore(a, state, details)
+		}
 		return cardSelectionScore(a, state, details, false)
 	}
 	if strings.Contains(text, "milestone") {
@@ -2371,13 +2440,14 @@ func strategicScore(a BotAction, state *StateSnapshot) int {
 		if state != nil && state.Temperature >= maxTemperature {
 			return -500
 		}
-		return 760 + terraformingPressure(state)
+		return 760 + terraformingPressure(state) + milestoneProgressScore("raise temperature 1 step raise your tr 1 step", CardEval{Name: "Convert Heat"}, state, true)
 	}
 	if strings.Contains(text, "convert plants") {
 		score := 820 + terraformingPressure(state)
 		if state != nil && state.Oxygen >= maxOxygen {
 			score -= 120
 		}
+		score += milestoneProgressScore("place a greenery tile raise oxygen 1 step", CardEval{Name: "Convert Plants"}, state, true)
 		return score
 	}
 	if strings.Contains(text, "action") {
@@ -2390,7 +2460,7 @@ func strategicScore(a BotAction, state *StateSnapshot) int {
 		return placementScore(a, state)
 	}
 	if strings.Contains(text, "pass") {
-		return -9000
+		return passActionScore(state)
 	}
 	return cardSelectionScore(a, state, details, false)
 }
@@ -2438,6 +2508,13 @@ func awardActionScore(text string, state *StateSnapshot) int {
 		stage := gameStage(state)
 		margin := a.Mine - a.BestOther
 		score := 180 - costPenalty[funded]
+		if a.Rank > 1 {
+			score = -420 - costPenalty[funded]*2
+			if stage == "late" && a.Rank == 2 && a.Best-a.Mine <= 1 {
+				score += 140
+			}
+			return score
+		}
 		if a.Rank == 1 && margin >= 1 {
 			score = 560 + margin*25 - costPenalty[funded]
 		} else if a.Rank == 1 {
@@ -2449,6 +2526,12 @@ func awardActionScore(text string, state *StateSnapshot) int {
 			score -= 420
 			if a.Rank == 1 && margin >= 3 {
 				score += 140
+			}
+		}
+		if noMilestonesClaimed(state) && state.Generation < targetFinishGeneration(playerCount(state))-3 {
+			score -= 260 + cardPaceStrictness(state)*12
+			if a.Rank == 1 && margin >= 5 {
+				score += 120
 			}
 		}
 		if state.My.MC < 20 && stage != "late" {
@@ -2484,6 +2567,106 @@ func noMilestonesClaimed(state *StateSnapshot) bool {
 		}
 	}
 	return len(state.Milestones) > 0
+}
+
+func passActionScore(state *StateSnapshot) int {
+	if state == nil {
+		return -260
+	}
+	score := -260
+	if terraformingPressure(state) == 0 {
+		score += 60
+	}
+	if targetGenerationsLeft(state) <= 1 {
+		score += 40
+	}
+	if state.My.CardsInHand == 0 {
+		score += 35
+	}
+	if state.My.MC < reserveMC(state) {
+		score += 35
+	}
+	return score
+}
+
+func playerTargetScore(a BotAction, state *StateSnapshot) int {
+	targetColor := findString(a.Response, "player")
+	if state == nil || targetColor == "" {
+		return 0
+	}
+	target, ok := findPlayerByColor(state, targetColor)
+	if !ok {
+		return 0
+	}
+	text := normalizeText(pretty(a.Response) + " " + strings.Join(a.Titles, " "))
+	self := strings.EqualFold(target.Color, state.My.Color)
+	harmful := isHarmfulTargetPrompt(text)
+	if !harmful {
+		if self {
+			return 260
+		}
+		return 40
+	}
+	if self {
+		return -2400
+	}
+	score := 260
+	if target.Passed {
+		score -= 25
+	}
+	if containsAny(text, "plant production", "plants production") {
+		score += target.PlantProd*70 + target.Plants*8
+	}
+	if containsAny(text, "energy production") {
+		score += target.EnergyProd * 55
+	}
+	if containsAny(text, "heat production") {
+		score += target.HeatProd * 45
+	}
+	if containsAny(text, "steel production") {
+		score += target.SteelProd * 55
+	}
+	if containsAny(text, "titanium production") {
+		score += target.TitaniumProd * 60
+	}
+	if containsAny(text, "mc production", "megacredit production", "credits production") {
+		score += target.MCProd * 45
+	}
+	if containsAny(text, "plant", "plants") && !containsAny(text, "production") {
+		score += target.Plants * 24
+	}
+	if containsAny(text, "heat") && !containsAny(text, "production") {
+		score += target.Heat * 8
+	}
+	if containsAny(text, "steel") && !containsAny(text, "production") {
+		score += target.Steel * 12
+	}
+	if containsAny(text, "titanium") && !containsAny(text, "production") {
+		score += target.Titanium * 14
+	}
+	if containsAny(text, "mc", "megacredit", "credits") && !containsAny(text, "production") {
+		score += target.MC * 4
+	}
+	return score
+}
+
+func isHarmfulTargetPrompt(text string) bool {
+	return containsAny(text, "decrease", "remove", "steal", "lose", "lost", "attack")
+}
+
+func findPlayerByColor(state *StateSnapshot, color string) (PlayerSnapshot, bool) {
+	if state == nil {
+		return PlayerSnapshot{}, false
+	}
+	for _, p := range state.Players {
+		if strings.EqualFold(p.Color, color) {
+			return p, true
+		}
+	}
+	if strings.EqualFold(state.My.Color, color) {
+		return state.My, true
+	}
+	return PlayerSnapshot{}, false
 }
 
 func sellPatentsScore(a BotAction, state *StateSnapshot, details map[string]CardEval) int {
@@ -2545,6 +2728,54 @@ func sellCandidateScore(card CardEval, state *StateSnapshot) int {
 	}
 	if value >= 95 && !requirementImpossible(text, state) {
 		score -= (value - 90) / 2
+	}
+	return score
+}
+
+func discardSelectionScore(a BotAction, state *StateSnapshot, details map[string]CardEval) int {
+	selected := selectedCardNames(a)
+	if len(selected) == 0 {
+		return -9000
+	}
+	score := 0
+	for _, name := range selected {
+		detail := details[name]
+		if detail.Name == "" {
+			detail = CardEval{Name: name}
+		}
+		score += discardCandidateScore(detail, state)
+	}
+	if len(selected) > 1 {
+		score -= (len(selected) - 1) * 20
+	}
+	return score
+}
+
+func discardCandidateScore(card CardEval, state *StateSnapshot) int {
+	value := cardKeepValue(card, state)
+	score := -value
+	text := normalizeText(card.Name + " " + card.Type + " " + strings.Join(card.Tags, " ") + " " + card.Desc)
+	if requirementImpossible(text, state) {
+		score += 240
+	} else if requirementPenalty(text, state) >= 120 {
+		score += 90
+	}
+	if productionRestrictionPenalty(text, state) >= 100 {
+		score += 90
+	}
+	if state != nil {
+		if hasEngineText(text) && !hasTerraformingText(text) && targetGenerationsLeft(state) <= 2 {
+			score += 45 + cardPaceStrictness(state)*5
+		}
+		if isPureVP(text, card) && gameStage(state) == "early" {
+			score += 35
+		}
+	}
+	if hasTerraformingText(text) && !requirementImpossible(text, state) {
+		score -= 70
+	}
+	if productionEnablerBonus(card, state, nil) > 0 {
+		score -= 500
 	}
 	return score
 }
@@ -2659,6 +2890,7 @@ func cardKeepValue(card CardEval, state *StateSnapshot) int {
 		score += tagSynergyScore(card.Tags, state)
 	}
 	score += milestoneCardPressureScore(text, card, state)
+	score += milestoneProgressScore(text, card, state, false)
 	score -= handBloatPenalty(card, state)
 	if card.Cost > 0 {
 		switch stage {
@@ -2813,6 +3045,7 @@ func cardPlayValue(card CardEval, state *StateSnapshot) int {
 	if containsAny(text, "remove", "opponent", "any player") && containsAny(text, "plants", "plant") && exposedOpponentPlants(state) {
 		value += 85
 	}
+	value += milestoneProgressScore(text, card, state, true)
 	return value
 }
 
@@ -3019,6 +3252,73 @@ func milestoneCardPressureScore(text string, card CardEval, state *StateSnapshot
 	return score
 }
 
+func milestoneProgressScore(text string, card CardEval, state *StateSnapshot, immediate bool) int {
+	if state == nil {
+		return 0
+	}
+	score := 0
+	for _, m := range state.Milestones {
+		if m.ClaimedBy != "" || m.Mine < 0 {
+			continue
+		}
+		need := milestoneLikelyThreshold(m.Name)
+		if need <= 0 || m.Mine >= need {
+			continue
+		}
+		progress := milestoneProgressForAction(m.Name, text, card)
+		if progress <= 0 {
+			continue
+		}
+		gap := need - m.Mine
+		if gap <= progress {
+			score += 210
+		} else if gap == progress+1 {
+			score += 110
+		} else if gap <= 3 && !immediate {
+			score += 45
+		}
+		if m.BestOther >= 0 && m.BestOther >= m.Mine-1 {
+			score += 70
+		}
+		if immediate {
+			score += 35
+		}
+	}
+	return score
+}
+
+func milestoneProgressForAction(name string, text string, card CardEval) int {
+	switch strings.ToLower(name) {
+	case "terraformer":
+		if hasTerraformingText(text) {
+			if containsAny(text, "2 step", "2 steps", "raise your tr 2", "terraforming rating 2") {
+				return 2
+			}
+			return 1
+		}
+	case "mayor":
+		if strings.Contains(text, "city tile") || strings.Contains(text, "capital tile") || strings.Contains(text, "place a city") {
+			return 1
+		}
+	case "gardener":
+		if containsAny(text, "place a greenery", "greenery tile") {
+			return 1
+		}
+		if containsAny(text, "plant production") {
+			return 1
+		}
+	case "builder":
+		if cardHasTag(card, "building") {
+			return 1
+		}
+	case "planner":
+		if containsAny(text, "draw", "take 1 card", "take 2 cards", "card into your hand", "cards into your hand") {
+			return 1
+		}
+	}
+	return 0
+}
+
 func milestoneLikelyThreshold(name string) int {
 	switch strings.ToLower(name) {
 	case "terraformer":
@@ -3050,6 +3350,7 @@ func standardProjectScore(card string, state *StateSnapshot) int {
 	switch strings.ToLower(card) {
 	case "city", "city:sp":
 		score := 70
+		synthetic := CardEval{Name: "City", Desc: "Place a city tile."}
 		site, hasSite := bestCitySite(state)
 		if hasSite {
 			score += site.Score
@@ -3075,9 +3376,11 @@ func standardProjectScore(card string, state *StateSnapshot) int {
 		if state != nil && state.My.Cities == 0 && stage != "late" {
 			score += 15
 		}
+		score += milestoneProgressScore("place a city tile", synthetic, state, true)
 		return score
 	case "greenery", "greenery:sp":
 		score := 145
+		synthetic := CardEval{Name: "Greenery", Desc: "Place a greenery tile. Raise oxygen 1 step."}
 		if oxyLeft > 0 {
 			score += globalStepTempoScore("oxygen", state) + oxyLeft*5
 		}
@@ -3087,9 +3390,11 @@ func standardProjectScore(card string, state *StateSnapshot) int {
 		if stage == "late" {
 			score += 45
 		}
+		score += milestoneProgressScore("place a greenery tile raise oxygen 1 step", synthetic, state, true)
 		return score
 	case "aquifer", "aquifer:sp":
 		score := 135
+		synthetic := CardEval{Name: "Aquifer", Desc: "Place an ocean tile."}
 		if state != nil && oceanLeft <= 0 {
 			return -500
 		}
@@ -3099,9 +3404,11 @@ func standardProjectScore(card string, state *StateSnapshot) int {
 		if state != nil && state.Generation >= 6 && oceanLeft >= 4 {
 			score += 35
 		}
+		score += milestoneProgressScore("place an ocean tile raise your tr 1 step", synthetic, state, true)
 		return score
 	case "asteroid:sp":
 		score := 135
+		synthetic := CardEval{Name: "Asteroid", Desc: "Raise temperature 1 step."}
 		if state != nil && tempLeft <= 0 {
 			return -500
 		}
@@ -3114,6 +3421,7 @@ func standardProjectScore(card string, state *StateSnapshot) int {
 		if state != nil && state.Generation >= 8 && state.My.HeatProd < 4 && tempLeft >= 6 {
 			score += 35
 		}
+		score += milestoneProgressScore("raise temperature 1 step raise your tr 1 step", synthetic, state, true)
 		return score
 	case "power plant:sp":
 		score := 15
@@ -3178,6 +3486,8 @@ func blueActionScore(details map[string]CardEval, text string, state *StateSnaps
 	score := 45
 	drawAction := false
 	terraformingAction := false
+	productionAction := false
+	resourceScoringAction := false
 	for _, d := range details {
 		cardText := normalizeText(d.Name + " " + d.Desc)
 		if containsAny(cardText, "draw", "card into your hand") {
@@ -3194,9 +3504,13 @@ func blueActionScore(details map[string]CardEval, text string, state *StateSnaps
 		}
 		if containsAny(cardText, "add 1 animal", "add an animal", "add 1 microbe", "add a microbe", "add 1 floater", "add a floater") {
 			score += 70
+			resourceScoringAction = true
 		}
 		if containsAny(cardText, "gain", "production", "raise", "ocean", "greenery", "temperature", "oxygen") {
 			score += 35
+		}
+		if containsAny(cardText, "production") {
+			productionAction = true
 		}
 	}
 	if containsAny(text, "do nothing", "skip") {
@@ -3210,6 +3524,9 @@ func blueActionScore(details map[string]CardEval, text string, state *StateSnaps
 	}
 	if pressure := terraformingPressure(state); pressure >= 80 && terraformingAction {
 		score += pressure / 2
+	}
+	if state != nil && productionAction && !terraformingAction && !resourceScoringAction && targetGenerationsLeft(state) <= 2 {
+		score -= 260 + cardPaceStrictness(state)*12
 	}
 	return score
 }
@@ -3261,17 +3578,43 @@ func reserveMC(state *StateSnapshot) int {
 		return 0
 	}
 	stage := gameStage(state)
-	if stage == "late" {
-		return 0
-	}
 	reserve := 6
+	if stage == "late" {
+		reserve = 0
+	}
 	if claimableMilestoneExists(state) {
 		reserve = 8
+	}
+	if closeMilestoneExists(state) {
+		reserve = maxInt(reserve, 8)
 	}
 	if state.My.CardsInHand >= 5 {
 		reserve += 3
 	}
 	return reserve
+}
+
+func closeMilestoneExists(state *StateSnapshot) bool {
+	if state == nil {
+		return false
+	}
+	for _, m := range state.Milestones {
+		if m.ClaimedBy != "" || m.Mine < 0 {
+			continue
+		}
+		need := milestoneLikelyThreshold(m.Name)
+		if need <= 0 {
+			continue
+		}
+		gap := need - m.Mine
+		if gap >= 0 && gap <= 1 {
+			return true
+		}
+		if gap == 2 && m.BestOther >= m.Mine-1 {
+			return true
+		}
+	}
+	return false
 }
 
 func placementScore(a BotAction, state *StateSnapshot) int {
@@ -3655,6 +3998,15 @@ func requirementPenalty(text string, state *StateSnapshot) int {
 			penalty += gap * 30
 		}
 	}
+	if req, ok := cityRequirement(text); ok {
+		gap := req - cityRequirementCount(text, state)
+		if gap > 0 {
+			penalty += gap * 45
+			if stage == "early" {
+				penalty += 25
+			}
+		}
+	}
 	if stage == "late" && penalty > 0 {
 		penalty += 45
 	}
@@ -3869,6 +4221,33 @@ func tagRequirement(text string, tag string) (int, bool) {
 	return numberBeforeAny(text, " "+tag)
 }
 
+func cityRequirement(text string) (int, bool) {
+	if !strings.Contains(text, "cit") {
+		return 0, false
+	}
+	if n, ok := numberBeforeAny(text, " city", " cities"); ok {
+		return n, true
+	}
+	return 0, false
+}
+
+func cityRequirementCount(text string, state *StateSnapshot) int {
+	if state == nil {
+		return 0
+	}
+	if containsAny(text, "you have", "your city", "your cities") {
+		return state.My.Cities
+	}
+	total := 0
+	for _, p := range state.Players {
+		total += p.Cities
+	}
+	if total == 0 {
+		total = state.My.Cities
+	}
+	return total
+}
+
 func numberBeforeAny(text string, markers ...string) (int, bool) {
 	for _, marker := range markers {
 		if n, ok := numberBefore(text, marker); ok {
@@ -3891,11 +4270,45 @@ func numberBefore(text string, marker string) (int, bool) {
 	for i >= 0 && ((text[i] >= '0' && text[i] <= '9') || text[i] == '-') {
 		i--
 	}
+	if end != i+1 {
+		n, err := strconv.Atoi(text[i+1 : end])
+		return n, err == nil
+	}
+	i = end - 1
+	for i >= 0 && ((text[i] >= 'a' && text[i] <= 'z') || text[i] == '-') {
+		i--
+	}
 	if end == i+1 {
 		return 0, false
 	}
-	n, err := strconv.Atoi(text[i+1 : end])
-	return n, err == nil
+	return wordNumber(text[i+1 : end])
+}
+
+func wordNumber(word string) (int, bool) {
+	switch strings.TrimSpace(word) {
+	case "one", "a", "an":
+		return 1, true
+	case "two":
+		return 2, true
+	case "three":
+		return 3, true
+	case "four":
+		return 4, true
+	case "five":
+		return 5, true
+	case "six":
+		return 6, true
+	case "seven":
+		return 7, true
+	case "eight":
+		return 8, true
+	case "nine":
+		return 9, true
+	case "ten":
+		return 10, true
+	default:
+		return 0, false
+	}
 }
 
 func numberAfter(text string, marker string) (int, bool) {
@@ -4060,7 +4473,7 @@ func priority(a BotAction) int {
 func cardChoicePrompt(text string) bool {
 	for _, needle := range []string{
 		"select corporation", "select prelude", "select project cards", "select project card",
-		"draft", "research", "buy cards", "choose cards", "keep",
+		"draft", "research", "buy cards", "choose cards", "keep", "discard",
 	} {
 		if strings.Contains(text, needle) {
 			return true
