@@ -221,6 +221,32 @@ func TestChooseCardIndexesPriorityRanksCardQuality(t *testing.T) {
 	}
 }
 
+func TestInitialProjectSelectionStartsLean(t *testing.T) {
+	group := InitialCardGroup{
+		Title: "Select project cards",
+		Min:   0,
+		Max:   10,
+		Cards: []InitialCard{
+			{Name: "Sponsors", Cost: 6, Detail: "Sponsors: type=automated cost=6 desc=Increase your MC production 2 steps."},
+			{Name: "Development Center", Cost: 11, Detail: "Development Center: type=active cost=11 tags=science,building action=yes desc=Action: spend 1 energy to draw 1 card."},
+			{Name: "Acquired Company", Cost: 10, Detail: "Acquired Company: type=automated cost=10 tags=earth desc=Increase your MC production 3 steps."},
+			{Name: "Power Plant", Cost: 4, Detail: "Power Plant: type=automated cost=4 tags=power,building desc=Increase your energy production 1 step."},
+			{Name: "Asteroid", Cost: 14, Detail: "Asteroid: type=event cost=14 tags=space,event desc=Raise temperature 1 step. Remove up to 3 plants from any player."},
+			{Name: "Okay Steel", Cost: 8, Detail: "Okay Steel: type=automated cost=8 tags=building desc=Gain 3 steel."},
+			{Name: "Minor Draw", Cost: 8, Detail: "Minor Draw: type=automated cost=8 tags=science desc=Draw 1 card."},
+			{Name: "Small Animals", Cost: 6, Detail: "Small Animals: type=active cost=6 tags=animal action=yes desc=Action: add 1 animal to this card."},
+			{Name: "Distant VP", Cost: 30, Detail: "Distant VP: type=automated cost=30 vp=3 desc=Requires 12% oxygen."},
+			{Name: "Speculative Jovian", Cost: 24, Detail: "Speculative Jovian: type=automated cost=24 tags=jovian vp=special desc=1 VP per Jovian tag you have."},
+		},
+	}
+	state := &StateSnapshot{Generation: 1, RemainingGlobalStep: 40}
+
+	selected := chooseCardIndexesPriority(group, state)
+	if len(selected) > 6 {
+		t.Fatalf("selected %d opening projects %v, want at most 6", len(selected), selected)
+	}
+}
+
 func TestAwardScoreDefersToClaimableMilestone(t *testing.T) {
 	state := &StateSnapshot{
 		Generation:          6,
@@ -260,6 +286,54 @@ func TestStandardProjectsFavorLaggingGlobalTrack(t *testing.T) {
 	asteroid := standardProjectScore("Asteroid:SP", state)
 	if greenery <= asteroid {
 		t.Fatalf("greenery score = %d, asteroid score = %d; want lagging oxygen prioritized", greenery, asteroid)
+	}
+}
+
+func TestUrgentPacePrefersStandardTerraformingOverEngineCard(t *testing.T) {
+	state := &StateSnapshot{
+		Generation:          12,
+		Temperature:         -24,
+		Oxygen:              4,
+		Oceans:              3,
+		RemainingGlobalStep: 31,
+		My:                  PlayerSnapshot{Color: "red", MC: 40},
+	}
+	engine := BotAction{
+		Response: map[string]any{"type": "projectCard", "card": "Sponsors", "payment": map[string]any{"megacredits": 6}},
+		Titles:   []string{"Take your next action", "card Sponsors: type=automated cost=6 desc=Increase your MC production 2 steps."},
+	}
+	asteroid := BotAction{
+		Response: map[string]any{"type": "projectCard", "card": "Asteroid:SP", "payment": map[string]any{"megacredits": 14}},
+		Titles:   []string{"Take your next action", "Standard projects", "card Asteroid:SP"},
+	}
+
+	chosen := choosePriority([]BotAction{engine, asteroid}, testRand(), state)
+	if findString(chosen.Response, "card") != "Asteroid:SP" {
+		t.Fatalf("choosePriority picked %q, want Asteroid:SP under urgent pace", actionSummary(chosen, state))
+	}
+}
+
+func TestUrgentPacePenalizesNonTerraformingDrawAction(t *testing.T) {
+	state := &StateSnapshot{
+		Generation:          11,
+		Temperature:         -20,
+		Oxygen:              5,
+		Oceans:              4,
+		RemainingGlobalStep: 25,
+		My:                  PlayerSnapshot{Color: "red", MC: 30},
+	}
+	draw := BotAction{
+		Response: map[string]any{"type": "option", "action": "Development Center"},
+		Titles:   []string{"Take action", "card Development Center: type=active cost=11 tags=science,building action=yes desc=Action: spend 1 energy to draw 1 card."},
+	}
+	greenery := BotAction{
+		Response: map[string]any{"type": "projectCard", "card": "Greenery", "payment": map[string]any{"megacredits": 23}},
+		Titles:   []string{"Take your next action", "Standard projects", "card Greenery:SP"},
+	}
+
+	chosen := choosePriority([]BotAction{draw, greenery}, testRand(), state)
+	if findString(chosen.Response, "card") != "Greenery" {
+		t.Fatalf("choosePriority picked %q, want Greenery under urgent pace", actionSummary(chosen, state))
 	}
 }
 
@@ -325,6 +399,156 @@ func TestCardKeepValueRewardsTagSynergyAndMilestoneRace(t *testing.T) {
 
 	if cardKeepValue(building, state) <= cardKeepValue(plain, state)+30 {
 		t.Fatalf("building value = %d, plain value = %d; want tag/milestone race rewarded", cardKeepValue(building, state), cardKeepValue(plain, state))
+	}
+}
+
+func TestCardSelectionThresholdRisesWithHandSize(t *testing.T) {
+	group := InitialCardGroup{
+		Title: "Select project cards",
+		Min:   0,
+		Max:   4,
+		Cards: []InitialCard{
+			{Name: "Sponsors", Cost: 6, Detail: "Sponsors: type=automated cost=6 desc=Increase your MC production 2 steps."},
+			{Name: "Development Center", Cost: 11, Detail: "Development Center: type=active cost=11 tags=science,building action=yes desc=Action: spend 1 energy to draw 1 card."},
+			{Name: "Okay Steel", Cost: 8, Detail: "Okay Steel: type=automated cost=8 tags=building desc=Gain 3 steel."},
+			{Name: "Speculation", Cost: 12, Detail: "Speculation: type=automated cost=12 tags=science desc=Draw 1 card."},
+		},
+	}
+	lean := &StateSnapshot{Generation: 4, RemainingGlobalStep: 28, My: PlayerSnapshot{CardsInHand: 4}}
+	bloated := &StateSnapshot{Generation: 4, RemainingGlobalStep: 28, My: PlayerSnapshot{CardsInHand: 24}}
+
+	leanSelected := chooseCardIndexesPriority(group, lean)
+	bloatedSelected := chooseCardIndexesPriority(group, bloated)
+	if len(bloatedSelected) >= len(leanSelected) {
+		t.Fatalf("lean selected %v, bloated selected %v; want bloated hand to keep fewer cards", leanSelected, bloatedSelected)
+	}
+}
+
+func TestRequirementPenaltyRejectsImpossibleMaxRequirement(t *testing.T) {
+	state := &StateSnapshot{Generation: 12, Oxygen: 12, Oceans: 8, Temperature: 4, RemainingGlobalStep: 3}
+	card := CardEval{Name: "Arctic Algae", Type: "automated", Cost: 12, Desc: "Requires max 6% oxygen. Increase your plant production 1 step."}
+
+	if requirementPenalty(normalizeText(card.Desc), state) < 200 {
+		t.Fatalf("requirement penalty = %d, want impossible max requirement heavily penalized", requirementPenalty(normalizeText(card.Desc), state))
+	}
+	if cardKeepValue(card, state) >= 0 {
+		t.Fatalf("card keep value = %d, want impossible requirement card below zero", cardKeepValue(card, state))
+	}
+}
+
+func TestProductionRestrictionPenaltyBlocksEnergyCostCard(t *testing.T) {
+	state := &StateSnapshot{Generation: 4, RemainingGlobalStep: 28, My: PlayerSnapshot{EnergyProd: 0}}
+	card := CardEval{Name: "Strip Mine", Type: "automated", Cost: 25, Tags: []string{"building"}, Desc: "Decrease your energy production 2 steps. Increase your steel production 2 steps and titanium production 1 step."}
+
+	if productionRestrictionPenalty(normalizeText(card.Desc), state) < 150 {
+		t.Fatalf("production restriction penalty = %d, want strong blocked-card penalty", productionRestrictionPenalty(normalizeText(card.Desc), state))
+	}
+	if cardKeepValue(card, state) >= 0 {
+		t.Fatalf("card keep value = %d, want blocked production-cost card below zero", cardKeepValue(card, state))
+	}
+}
+
+func TestProductionEnablerBonusPicksEnergyProductionForBlockedCard(t *testing.T) {
+	group := InitialCardGroup{
+		Title: "Select project cards",
+		Min:   0,
+		Max:   3,
+		Cards: []InitialCard{
+			{Name: "Strip Mine", Cost: 25, Detail: "Strip Mine: type=automated cost=25 tags=building desc=Decrease your energy production 2 steps. Increase your steel production 2 steps and titanium production 1 step."},
+			{Name: "Power Plant", Cost: 4, Detail: "Power Plant: type=automated cost=4 tags=power,building desc=Increase your energy production 1 step."},
+			{Name: "Power Infrastructure", Cost: 8, Detail: "Power Infrastructure: type=automated cost=8 tags=power,building desc=Increase your energy production 2 steps."},
+		},
+	}
+	state := &StateSnapshot{Generation: 1, RemainingGlobalStep: 40, My: PlayerSnapshot{EnergyProd: 0}}
+
+	selected := chooseCardIndexesPriority(group, state)
+	if containsInt(selected, 0) {
+		t.Fatalf("selected %v, want blocked Strip Mine skipped at zero energy production", selected)
+	}
+	if !containsInt(selected, 2) {
+		t.Fatalf("selected %v, want 2-energy production enabler selected", selected)
+	}
+}
+
+func TestProductionEnablerBonusUsesHandDetails(t *testing.T) {
+	state := &StateSnapshot{
+		Generation:          4,
+		RemainingGlobalStep: 28,
+		My:                  PlayerSnapshot{EnergyProd: 0},
+		Hand: []CardEval{{
+			Name: "Strip Mine",
+			Type: "automated",
+			Cost: 25,
+			Desc: "Decrease your energy production 2 steps. Increase your steel production 2 steps and titanium production 1 step.",
+		}},
+	}
+	enabler := CardEval{Name: "Power Infrastructure", Type: "automated", Cost: 8, Desc: "Increase your energy production 2 steps."}
+	filler := CardEval{Name: "Filler", Type: "automated", Cost: 8, Desc: "Gain 3 MC."}
+
+	if productionEnablerBonus(enabler, state, nil) <= productionEnablerBonus(filler, state, nil)+80 {
+		t.Fatalf("enabler bonus = %d, filler bonus = %d; want hand blocked-card enabler boosted", productionEnablerBonus(enabler, state, nil), productionEnablerBonus(filler, state, nil))
+	}
+}
+
+func TestPowerPlantStandardProjectUsesHandDetails(t *testing.T) {
+	state := &StateSnapshot{
+		Generation:          4,
+		RemainingGlobalStep: 28,
+		My:                  PlayerSnapshot{EnergyProd: 0},
+		Hand: []CardEval{{
+			Name: "Energy Tapping",
+			Type: "automated",
+			Cost: 3,
+			Desc: "Decrease your energy production 1 step. Increase your MC production 1 step.",
+		}},
+	}
+
+	withBlockedHand := standardProjectScore("Power Plant:SP", state)
+	state.Hand = nil
+	withoutBlockedHand := standardProjectScore("Power Plant:SP", state)
+	if withBlockedHand <= withoutBlockedHand {
+		t.Fatalf("power plant score with blocked hand = %d, without = %d; want hand details to boost enabler", withBlockedHand, withoutBlockedHand)
+	}
+}
+
+func TestSellPatentsScoresProductionBlockedCards(t *testing.T) {
+	state := &StateSnapshot{Generation: 8, RemainingGlobalStep: 18, My: PlayerSnapshot{CardsInHand: 18, EnergyProd: 0}}
+	sell := BotAction{
+		Response: map[string]any{"type": "projectCard", "card": "Sell Patents:SP", "cards": []any{"Strip Mine"}},
+		Titles: []string{
+			"Standard projects",
+			"card Strip Mine: type=automated cost=25 tags=building desc=Decrease your energy production 2 steps. Increase your steel production 2 steps and titanium production 1 step.",
+			"card Sell Patents:SP",
+		},
+	}
+
+	if sellPatentsScore(sell, state, cardDetailsByName(sell.Titles)) <= 0 {
+		t.Fatalf("sell patents score = %d, want positive score for blocked card in large hand", sellPatentsScore(sell, state, cardDetailsByName(sell.Titles)))
+	}
+}
+
+func TestSellPatentsScoresDeadCardsInBloatedHand(t *testing.T) {
+	state := &StateSnapshot{
+		Generation:          12,
+		Oxygen:              12,
+		Oceans:              8,
+		Temperature:         4,
+		RemainingGlobalStep: 3,
+		My:                  PlayerSnapshot{CardsInHand: 26},
+	}
+	sell := BotAction{
+		Response: map[string]any{"type": "projectCard", "card": "Sell Patents:SP", "cards": []any{"Arctic Algae"}},
+		Titles: []string{
+			"Standard projects",
+			"card Arctic Algae: type=automated cost=12 desc=Requires max 6% oxygen. Increase your plant production 1 step.",
+			"card Sell Patents:SP",
+		},
+	}
+	pass := BotAction{Response: map[string]any{"type": "pass"}, Titles: []string{"Pass"}}
+
+	chosen := choosePriority([]BotAction{pass, sell}, testRand(), state)
+	if !strings.Contains(strings.ToLower(strings.Join(chosen.Titles, " ")), "sell patents") {
+		t.Fatalf("choosePriority picked %q, want Sell Patents", actionSummary(chosen, state))
 	}
 }
 

@@ -6,6 +6,11 @@ import {Context} from './IHandler';
 import {Request} from '../Request';
 import {Response} from '../Response';
 import {ICard, isIActionCard} from '../cards/ICard';
+import {CardModel} from '../../common/models/CardModel';
+
+type BotCardModel = CardModel & {
+  botCardDetail?: string;
+};
 
 /**
  * API endpoint intended for external bots.
@@ -39,7 +44,14 @@ export class ApiBotPlayer extends Handler {
     try {
       const player = game.getPlayerById(playerId);
       ctx.ipTracker.addParticipant(playerId, ctx.ip);
-      const model = Server.getPlayerModel(player) as ReturnType<typeof Server.getPlayerModel> & {botTableau?: Array<{color: string, cards: Array<string>}>};
+      const model = Server.getPlayerModel(player) as ReturnType<typeof Server.getPlayerModel> & {botTableau?: Array<{color: string, cards: Array<string>}>, cardsInHand: ReadonlyArray<BotCardModel>};
+      model.cardsInHand = model.cardsInHand.map((card, index): BotCardModel => {
+        const sourceCard = player.cardsInHand[index];
+        return {
+          ...card,
+          botCardDetail: sourceCard === undefined ? undefined : compactCardDetail(sourceCard),
+        };
+      });
       model.botTableau = game.playersInGenerationOrder.map((p) => ({
         color: p.color,
         cards: Array.from(p.tableau).map(compactCardDetail),
