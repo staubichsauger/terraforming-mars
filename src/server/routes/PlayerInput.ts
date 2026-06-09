@@ -107,6 +107,7 @@ export class PlayerInput extends Handler {
           } else {
             if (isBotDecision(req)) {
               logBotDecision(player, player.getWaitingFor()?.toModel(player), entity);
+              logBotAIMetadata(player, req);
             }
             player.process(entity);
             responses.writeJson(res, ctx, Server.getPlayerModel(player));
@@ -147,6 +148,34 @@ function validateRunId(entity: any) {
 
 function isBotDecision(req: Request): boolean {
   return req.headers['x-tm-bot-decision'] === '1';
+}
+
+function logBotAIMetadata(player: IPlayer, req: Request): void {
+  const reason = encodedHeader(req, 'x-tm-bot-ai-reason');
+  const reasoning = encodedHeader(req, 'x-tm-bot-ai-reasoning');
+  const note = encodedHeader(req, 'x-tm-bot-ai-note');
+  if (reason !== '') {
+    player.game.log('${0} AI reason: ${1}', (b) => b.player(player).rawString(reason));
+  }
+  if (reasoning !== '') {
+    player.game.log('${0} AI reasoning: ${1}', (b) => b.player(player).rawString(reasoning));
+  }
+  if (note !== '') {
+    player.game.log('${0} AI note: ${1}', (b) => b.player(player).rawString(note));
+  }
+}
+
+function encodedHeader(req: Request, key: string): string {
+  const value = req.headers[key];
+  const encoded = Array.isArray(value) ? value[0] : value;
+  if (encoded === undefined || encoded === '') {
+    return '';
+  }
+  try {
+    return Buffer.from(encoded, 'base64').toString('utf8').trim();
+  } catch {
+    return '';
+  }
 }
 
 function logBotDecision(player: IPlayer, input: PlayerInputModel | undefined, response: InputResponse | undefined): void {

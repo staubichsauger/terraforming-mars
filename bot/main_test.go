@@ -276,6 +276,37 @@ func TestInitialProjectSelectionStartsLean(t *testing.T) {
 	}
 }
 
+func TestOpeningProjectSelectionScalesWithPlayerCount(t *testing.T) {
+	group := InitialCardGroup{
+		Title: "Select initial cards to buy",
+		Min:   0,
+		Max:   10,
+		Cards: []InitialCard{
+			{Name: "Sponsors", Cost: 6, Detail: "Sponsors: type=automated cost=6 desc=Increase your MC production 2 steps."},
+			{Name: "Acquired Company", Cost: 10, Detail: "Acquired Company: type=automated cost=10 tags=earth desc=Increase your MC production 3 steps."},
+			{Name: "Power Plant", Cost: 4, Detail: "Power Plant: type=automated cost=4 tags=power,building desc=Increase your energy production 1 step."},
+			{Name: "Asteroid", Cost: 14, Detail: "Asteroid: type=event cost=14 tags=space,event desc=Raise temperature 1 step."},
+			{Name: "Minor Draw", Cost: 8, Detail: "Minor Draw: type=automated cost=8 tags=science desc=Draw 1 card."},
+			{Name: "Okay Steel", Cost: 8, Detail: "Okay Steel: type=automated cost=8 tags=building desc=Gain 3 steel."},
+			{Name: "Small Animals", Cost: 6, Detail: "Small Animals: type=active cost=6 tags=animal action=yes desc=Action: add 1 animal to this card."},
+			{Name: "Speculative Jovian", Cost: 24, Detail: "Speculative Jovian: type=automated cost=24 tags=jovian vp=special desc=1 VP per Jovian tag you have."},
+			{Name: "Distant VP", Cost: 30, Detail: "Distant VP: type=automated cost=30 vp=3 desc=Requires 12% oxygen."},
+			{Name: "Research Lab", Cost: 11, Detail: "Research Lab: type=active cost=11 tags=science action=yes desc=Action: draw 1 card."},
+		},
+	}
+	twoPlayer := pressureTestState(2, 1, 40)
+	fivePlayer := pressureTestState(5, 1, 40)
+
+	twoSelected := chooseCardIndexesPriority(group, twoPlayer)
+	fiveSelected := chooseCardIndexesPriority(group, fivePlayer)
+	if len(fiveSelected) >= len(twoSelected) {
+		t.Fatalf("2p selected %v, 5p selected %v; want faster games to buy fewer opening cards", twoSelected, fiveSelected)
+	}
+	if len(fiveSelected) > 5 {
+		t.Fatalf("5p selected %d cards %v, want strict opening cap pressure", len(fiveSelected), fiveSelected)
+	}
+}
+
 func TestAwardScoreDefersToClaimableMilestone(t *testing.T) {
 	state := &StateSnapshot{
 		Generation:          6,
@@ -453,6 +484,44 @@ func TestCardSelectionThresholdRisesWithHandSize(t *testing.T) {
 	}
 }
 
+func TestLateResearchBuysFewerEngineCardsInFasterGames(t *testing.T) {
+	group := InitialCardGroup{
+		Title: "Select card(s) to buy",
+		Min:   0,
+		Max:   4,
+		Cards: []InitialCard{
+			{Name: "Development Center", Cost: 11, Detail: "Development Center: type=active cost=11 tags=science,building action=yes desc=Action: spend 1 energy to draw 1 card."},
+			{Name: "Business Network", Cost: 4, Detail: "Business Network: type=active cost=4 action=yes desc=Decrease your MC production 1 step. Action: look at the top card and buy it or discard it."},
+			{Name: "Asteroid", Cost: 14, Detail: "Asteroid: type=event cost=14 tags=space,event desc=Raise temperature 1 step."},
+			{Name: "Permafrost Extraction", Cost: 8, Detail: "Permafrost Extraction: type=event cost=8 desc=Requires -8 C or warmer. Place 1 ocean tile."},
+		},
+	}
+	twoPlayer := pressureTestState(2, 5, 26)
+	twoPlayer.My.MC = 35
+	fivePlayer := pressureTestState(5, 5, 26)
+	fivePlayer.My.MC = 35
+
+	twoSelected := chooseCardIndexesPriority(group, twoPlayer)
+	fiveSelected := chooseCardIndexesPriority(group, fivePlayer)
+	if len(fiveSelected) >= len(twoSelected) {
+		t.Fatalf("2p selected %v, 5p selected %v; want faster game research to be more selective", twoSelected, fiveSelected)
+	}
+	if containsInt(fiveSelected, 0) || containsInt(fiveSelected, 1) {
+		t.Fatalf("5p selected %v, want late draw/network engine cards skipped", fiveSelected)
+	}
+}
+
+func TestFastPacePenalizesExpensiveDelayedCards(t *testing.T) {
+	state := pressureTestState(5, 6, 22)
+	state.My.MC = 8
+	engine := CardEval{Name: "AI Central", Type: "active", Cost: 21, Tags: []string{"science", "building"}, Action: true, Desc: "Requires 3 science tags. Action: draw 2 cards."}
+	terraform := CardEval{Name: "Asteroid", Type: "event", Cost: 14, Tags: []string{"space", "event"}, Desc: "Raise temperature 1 step."}
+
+	if cardKeepValue(engine, state) >= cardKeepValue(terraform, state) {
+		t.Fatalf("engine value = %d, terraforming value = %d; want fast pace to prefer immediate terraforming", cardKeepValue(engine, state), cardKeepValue(terraform, state))
+	}
+}
+
 func TestRequirementPenaltyRejectsImpossibleMaxRequirement(t *testing.T) {
 	state := &StateSnapshot{Generation: 12, Oxygen: 12, Oceans: 8, Temperature: 4, RemainingGlobalStep: 3}
 	card := CardEval{Name: "Arctic Algae", Type: "automated", Cost: 12, Desc: "Requires max 6% oxygen. Increase your plant production 1 step."}
@@ -578,6 +647,37 @@ func TestSellPatentsScoresDeadCardsInBloatedHand(t *testing.T) {
 	chosen := choosePriority([]BotAction{pass, sell}, testRand(), state)
 	if !strings.Contains(strings.ToLower(strings.Join(chosen.Titles, " ")), "sell patents") {
 		t.Fatalf("choosePriority picked %q, want Sell Patents", actionSummary(chosen, state))
+	}
+}
+
+func TestSellPatentsCardPromptSelectsWeakCards(t *testing.T) {
+	group := InitialCardGroup{
+		Title: "Sell patents",
+		Min:   0,
+		Max:   4,
+		Cards: []InitialCard{
+			{Name: "Arctic Algae", Cost: 12, Detail: "Arctic Algae: type=automated cost=12 desc=Requires max 6% oxygen. Increase your plant production 1 step."},
+			{Name: "Development Center", Cost: 11, Detail: "Development Center: type=active cost=11 tags=science,building action=yes desc=Action: spend 1 energy to draw 1 card."},
+			{Name: "Asteroid", Cost: 14, Detail: "Asteroid: type=event cost=14 tags=space,event desc=Raise temperature 1 step."},
+			{Name: "Power Plant", Cost: 4, Detail: "Power Plant: type=automated cost=4 tags=power,building desc=Increase your energy production 1 step."},
+		},
+	}
+	state := pressureTestState(5, 7, 10)
+	state.Oxygen = 12
+	state.My.CardsInHand = 24
+	state.Hand = []CardEval{{
+		Name: "Energy Tapping",
+		Type: "automated",
+		Cost: 3,
+		Desc: "Decrease your energy production 1 step. Increase your MC production 1 step.",
+	}}
+
+	selected := chooseCardIndexesPriority(group, state)
+	if !containsInt(selected, 0) || !containsInt(selected, 1) {
+		t.Fatalf("selected %v, want dead requirement and late engine cards sold", selected)
+	}
+	if containsInt(selected, 2) || containsInt(selected, 3) {
+		t.Fatalf("selected %v, want useful terraforming/enabler cards kept", selected)
 	}
 }
 

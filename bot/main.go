@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -73,18 +74,20 @@ type ActionsModel struct {
 }
 
 type AIChooser struct {
-	client      *openrouter.Client
-	model       string
-	maxOptions  int
-	debug       bool
-	debugLog    *log.Logger
-	reasoning   string
-	structured  StructuredOutputMode
-	activeMode  StructuredOutputMode
-	timeout     time.Duration
-	retries     int
-	lastNote    string
-	personality string
+	client        *openrouter.Client
+	model         string
+	maxOptions    int
+	debug         bool
+	debugLog      *log.Logger
+	reasoning     string
+	structured    StructuredOutputMode
+	activeMode    StructuredOutputMode
+	timeout       time.Duration
+	retries       int
+	lastNote      string
+	lastReason    string
+	lastReasoning string
+	personality   string
 }
 
 type StateSnapshot struct {
@@ -483,6 +486,9 @@ func chooseInitialCardsPriority(groups []InitialCardGroup, state *StateSnapshot)
 }
 
 func chooseCardIndexesPriority(group InitialCardGroup, state *StateSnapshot) []int {
+	if isSellPatentsSelection(group) {
+		return chooseSellPatentIndexesPriority(group, state)
+	}
 	type rankedCard struct {
 		idx   int
 		score int
@@ -534,14 +540,18 @@ func chooseCardIndexesPriority(group InitialCardGroup, state *StateSnapshot) []i
 	case "prelude":
 		target = group.Max
 	case "project":
-		target = minInt(group.Max, maxInt(group.Min, 5))
+		target = minInt(group.Max, maxInt(group.Min, openingProjectTarget(state)))
 		if group.Max <= 4 {
 			target = group.Min
 		}
 	}
+	selectionMax := group.Max
+	if kind == "project" && isInitialProjectSelection(state) && group.Max > 4 {
+		selectionMax = minInt(group.Max, openingProjectTarget(state)+1)
+	}
 	selected := []int{}
 	for _, item := range ranked {
-		if len(selected) >= group.Max {
+		if len(selected) >= selectionMax {
 			break
 		}
 		if len(selected) >= target && item.score < cardSelectionKeepThreshold(kind, state) {
@@ -561,29 +571,86 @@ func chooseCardIndexesPriority(group InitialCardGroup, state *StateSnapshot) []i
 	return selected
 }
 
+func isSellPatentsSelection(group InitialCardGroup) bool {
+	title := strings.ToLower(group.Title)
+	return strings.Contains(title, "sell patents")
+}
+
+func chooseSellPatentIndexesPriority(group InitialCardGroup, state *StateSnapshot) []int {
+	type rankedCard struct {
+		idx   int
+		score int
+	}
+	ranked := make([]rankedCard, 0, len(group.Cards))
+	for idx, card := range group.Cards {
+		detail, ok := parseCardEval("card " + card.Detail)
+		if !ok {
+			detail = CardEval{Name: card.Name, Cost: card.Cost}
+		}
+		if detail.Name == "" {
+			detail.Name = card.Name
+		}
+		if detail.Cost == 0 {
+			detail.Cost = card.Cost
+		}
+		ranked = append(ranked, rankedCard{idx: idx, score: sellCandidateScore(detail, state)})
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].score != ranked[j].score {
+			return ranked[i].score > ranked[j].score
+		}
+		return ranked[i].idx < ranked[j].idx
+	})
+	threshold := 70 - minInt(handSizePressure(state)*2, 20)
+	if state != nil && state.My.CardsInHand >= 20 {
+		threshold -= 8
+	}
+	selected := []int{}
+	for _, item := range ranked {
+		if len(selected) >= group.Max {
+			break
+		}
+		if len(selected) >= group.Min && item.score < threshold {
+			continue
+		}
+		selected = append(selected, item.idx)
+	}
+	for _, item := range ranked {
+		if len(selected) >= group.Min {
+			break
+		}
+		if !containsInt(selected, item.idx) {
+			selected = append(selected, item.idx)
+		}
+	}
+	sort.Ints(selected)
+	return selected
+}
+
 func cardSelectionKeepThreshold(kind string, state *StateSnapshot) int {
 	stage := "mid"
 	handPressure := handSizePressure(state)
+	paceStrictness := cardPaceStrictness(state)
 	if state != nil {
 		stage = gameStage(state)
 	}
 	switch kind {
 	case "project":
-		extra := handPressure * 9
+		extra := handPressure*9 + paceStrictness*6
 		if isInitialProjectSelection(state) {
-			extra += 28
+			extra += 28 + paceStrictness*6
 		}
 		if stage == "early" {
 			return 42 + extra
 		}
 		if stage == "late" {
-			return 58 + extra + 12
+			return 58 + extra + 12 + paceStrictness*4
 		}
 		return 48 + extra
 	case "prelude", "corporation", "ceo":
 		return -1 << 20
 	default:
-		return 30 + handPressure*6
+		return 30 + handPressure*6 + paceStrictness*4
 	}
 }
 
@@ -592,11 +659,53 @@ func projectCardBuyTax(group InitialCardGroup, state *StateSnapshot) int {
 	if isInitialProjectSelection(state) && group.Max > 4 {
 		tax += 10
 	}
+	tax += cardPaceStrictness(state) * 3
+	if isInitialProjectSelection(state) {
+		tax += cardPaceStrictness(state) * 3
+	}
 	return tax
 }
 
 func isInitialProjectSelection(state *StateSnapshot) bool {
 	return state == nil || (state.Generation <= 1 && state.My.CardsInHand == 0)
+}
+
+func openingProjectTarget(state *StateSnapshot) int {
+	target := 5
+	switch pace := cardPaceStrictness(state); {
+	case pace >= 6:
+		target = 4
+	case pace >= 3:
+		target = 5
+	default:
+		target = 6
+	}
+	if !isInitialProjectSelection(state) {
+		target = 5
+	}
+	return target
+}
+
+func cardPaceStrictness(state *StateSnapshot) int {
+	if state == nil {
+		return 0
+	}
+	players := playerCount(state)
+	strictness := maxInt(0, players-2) * 2
+	left := targetFinishGeneration(players) - state.Generation
+	if left <= 5 {
+		strictness += maxInt(0, players-2)
+	}
+	if left <= 3 {
+		strictness += maxInt(0, players-1)
+	}
+	if left <= 1 {
+		strictness += 2
+	}
+	if state.Generation <= 1 {
+		strictness = maxInt(0, players-2) * 2
+	}
+	return strictness
 }
 
 func handSizePressure(state *StateSnapshot) int {
@@ -637,7 +746,7 @@ func initialGroupKind(group InitialCardGroup) string {
 		return "prelude"
 	case strings.Contains(title, "ceo"):
 		return "ceo"
-	case strings.Contains(title, "project"):
+	case strings.Contains(title, "project"), strings.Contains(title, "cards to buy"), strings.Contains(title, "card(s) to buy"), strings.Contains(title, "initial cards"):
 		return "project"
 	default:
 		return "card"
@@ -705,6 +814,8 @@ func (ai *AIChooser) debugf(format string, args ...any) {
 }
 
 func (ai *AIChooser) debugReasoning(resp openrouter.ChatCompletionResponse) {
+	reasoning := ai.collectReasoning(resp)
+	ai.lastReasoning = truncate(reasoning, 900)
 	if !ai.debug {
 		return
 	}
@@ -729,6 +840,39 @@ func (ai *AIChooser) debugReasoning(resp openrouter.ChatCompletionResponse) {
 			ai.debugf("AI message reasoning details choice %d: %s", i, pretty(msg.ReasoningDetails))
 		}
 	}
+}
+
+func (ai *AIChooser) collectReasoning(resp openrouter.ChatCompletionResponse) string {
+	parts := []string{}
+	for _, choice := range resp.Choices {
+		if choice.Reasoning != nil && strings.TrimSpace(*choice.Reasoning) != "" {
+			parts = append(parts, *choice.Reasoning)
+		}
+		msg := choice.Message
+		if msg.Reasoning != nil && strings.TrimSpace(*msg.Reasoning) != "" {
+			parts = append(parts, *msg.Reasoning)
+		}
+		if msg.ReasoningContent != nil && strings.TrimSpace(*msg.ReasoningContent) != "" {
+			parts = append(parts, *msg.ReasoningContent)
+		}
+		for _, detail := range choice.ReasoningDetails {
+			if detail.Text != "" {
+				parts = append(parts, detail.Text)
+			}
+			if detail.Summary != "" {
+				parts = append(parts, detail.Summary)
+			}
+		}
+		for _, detail := range msg.ReasoningDetails {
+			if detail.Text != "" {
+				parts = append(parts, detail.Text)
+			}
+			if detail.Summary != "" {
+				parts = append(parts, detail.Summary)
+			}
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, "\n"))
 }
 
 func (ai *AIChooser) reasoningConfig() *openrouter.ChatCompletionReasoning {
@@ -1034,6 +1178,7 @@ func (ai *AIChooser) chooseOnce(ctx context.Context, state *StateSnapshot, actio
 	if idx < 0 || idx >= len(candidates) {
 		return BotAction{}, fmt.Errorf("AI choice %d out of range", idx)
 	}
+	ai.lastReason = strings.TrimSpace(reason)
 	ai.rememberNote(note)
 	log.Printf("AI chose option %d/%d: %s note=%q", idx, len(candidates), reason, ai.lastNote)
 	return candidates[idx], nil
@@ -1046,6 +1191,8 @@ func (ai *AIChooser) ChooseInitialCards(ctx context.Context, state *StateSnapsho
 		selections, reason, note, err := ai.chooseInitialCardsOnce(attemptCtx, state, groups)
 		cancel()
 		if err == nil {
+			ai.lastReason = strings.TrimSpace(reason)
+			ai.rememberNote(note)
 			log.Printf("AI chose initial cards: %s note=%q", reason, note)
 			return selections, nil
 		}
@@ -1092,6 +1239,8 @@ func (ai *AIChooser) ChooseCardIndexes(ctx context.Context, state *StateSnapshot
 		selected, reason, note, err := ai.chooseCardIndexesOnce(attemptCtx, state, group)
 		cancel()
 		if err == nil {
+			ai.lastReason = strings.TrimSpace(reason)
+			ai.rememberNote(note)
 			log.Printf("AI chose cards for %q: %s note=%q", group.Title, reason, note)
 			return selected, nil
 		}
@@ -2357,20 +2506,45 @@ func sellPatentsScore(a BotAction, state *StateSnapshot, details map[string]Card
 		if detail.Name == "" {
 			detail = CardEval{Name: name}
 		}
-		value := cardKeepValue(detail, state)
-		score += 35 - value
-		text := normalizeText(detail.Name + " " + detail.Type + " " + strings.Join(detail.Tags, " ") + " " + detail.Desc)
-		if requirementImpossible(text, state) {
-			score += 180
-		} else if requirementPenalty(text, state) >= 100 {
-			score += 70
-		}
-		if productionRestrictionPenalty(text, state) >= 100 {
-			score += 80
-		}
-		if state != nil && isPureVP(text, detail) && gameStage(state) == "early" {
+		score += sellCandidateScore(detail, state)
+	}
+	return score
+}
+
+func sellCandidateScore(card CardEval, state *StateSnapshot) int {
+	value := cardKeepValue(card, state)
+	score := 35 - value
+	text := normalizeText(card.Name + " " + card.Type + " " + strings.Join(card.Tags, " ") + " " + card.Desc)
+	if requirementImpossible(text, state) {
+		score += 180
+	} else if requirementPenalty(text, state) >= 100 {
+		score += 70
+	}
+	if productionRestrictionPenalty(text, state) >= 100 {
+		score += 80
+	}
+	if state != nil {
+		if isPureVP(text, card) && gameStage(state) == "early" {
 			score += 35
 		}
+		if hasEngineText(text) && !hasTerraformingText(text) && targetGenerationsLeft(state) <= 3 {
+			score += 35 + cardPaceStrictness(state)*5
+		}
+		if state.My.CardsInHand >= 20 && value < weakCardThreshold(state) {
+			score += 30
+		}
+	}
+	if hasTerraformingText(text) && !requirementImpossible(text, state) {
+		score -= 80
+	}
+	if bonus := productionEnablerBonus(card, state, nil); bonus > 0 {
+		score -= 600
+	}
+	if card.Cost <= 10 && len(productionGains(text)) > 0 {
+		score -= 60
+	}
+	if value >= 95 && !requirementImpossible(text, state) {
+		score -= (value - 90) / 2
 	}
 	return score
 }
@@ -2403,26 +2577,27 @@ func cardSelectionScore(a BotAction, state *StateSnapshot, details map[string]Ca
 	}
 	if initial {
 		if !beginnerCorp {
-			score -= projectCount * 14
+			score -= projectCount * (14 + cardPaceStrictness(state)*2)
 			if projectCount < 4 {
 				score -= (4 - projectCount) * 35
 			}
-			if projectCount > 7 {
-				score -= (projectCount - 7) * 65
+			maxOpening := openingProjectTarget(state) + 1
+			if projectCount > maxOpening {
+				score -= (projectCount - maxOpening) * (65 + cardPaceStrictness(state)*10)
 			}
-			score -= weakProjects * 30
+			score -= weakProjects * (30 + cardPaceStrictness(state)*6)
 		} else {
 			score += projectCount * 8
 		}
 	} else {
-		score -= projectCount * (5 + handSizePressure(state)*3)
-		score -= weakProjects * (12 + handSizePressure(state)*8)
+		score -= projectCount * (5 + handSizePressure(state)*3 + cardPaceStrictness(state))
+		score -= weakProjects * (12 + handSizePressure(state)*8 + cardPaceStrictness(state)*4)
 	}
 	return score
 }
 
 func weakCardThreshold(state *StateSnapshot) int {
-	return 35 + handSizePressure(state)*7
+	return 35 + handSizePressure(state)*7 + cardPaceStrictness(state)*3
 }
 
 func cardKeepValue(card CardEval, state *StateSnapshot) int {
@@ -2454,6 +2629,7 @@ func cardKeepValue(card CardEval, state *StateSnapshot) int {
 			}
 		}
 	}
+	score -= engineTimingPenalty(text, card, state)
 	if card.Action {
 		if stage == "late" {
 			score += 12
@@ -2503,10 +2679,95 @@ func cardKeepValue(card CardEval, state *StateSnapshot) int {
 	if penalty := productionRestrictionPenalty(text, state); penalty > 0 {
 		score -= penalty
 	}
+	if penalty := realisticPlayabilityPenalty(card, text, state); penalty > 0 {
+		score -= penalty
+	}
 	if isPureVP(text, card) && stage == "early" {
 		score -= 45
 	}
 	return score
+}
+
+func engineTimingPenalty(text string, card CardEval, state *StateSnapshot) int {
+	if state == nil || !hasEngineText(text) || hasTerraformingText(text) {
+		return 0
+	}
+	left := targetGenerationsLeft(state)
+	strictness := cardPaceStrictness(state)
+	penalty := 0
+	if state.Generation >= 4 {
+		penalty += strictness * 8
+	}
+	if left <= 4 {
+		penalty += strictness * 10
+	}
+	if left <= 2 {
+		penalty += 28 + strictness*8
+	}
+	if containsAny(text, "draw", "take 1 card", "take 2 cards", "card into your hand", "cards into your hand", "discount", "cards cost", "less to play") {
+		penalty += strictness * 7
+	}
+	if card.Cost >= 18 {
+		penalty += strictness * 5
+	}
+	return penalty
+}
+
+func realisticPlayabilityPenalty(card CardEval, text string, state *StateSnapshot) int {
+	if state == nil || card.Type == "corporation" || card.Type == "prelude" {
+		return 0
+	}
+	left := targetGenerationsLeft(state)
+	if left > 5 && cardPaceStrictness(state) == 0 {
+		return 0
+	}
+	penalty := 0
+	gap := affordableGap(card, state)
+	if gap > 0 {
+		if left <= 3 {
+			penalty += gap * 4
+		} else if left <= 5 {
+			penalty += gap * 2
+		}
+	}
+	if card.Cost >= 20 && left <= 4 {
+		penalty += 20 + cardPaceStrictness(state)*4
+	}
+	if card.Cost >= 28 && left <= 5 {
+		penalty += 20
+	}
+	if requirementPenalty(text, state) > 0 && left <= 4 {
+		penalty += 20 + cardPaceStrictness(state)*5
+	}
+	if hasEngineText(text) && !hasTerraformingText(text) && left <= 3 {
+		penalty += 20
+	}
+	return penalty
+}
+
+func affordableGap(card CardEval, state *StateSnapshot) int {
+	if state == nil || card.Cost <= 0 {
+		return 0
+	}
+	budget := state.My.MC
+	if cardHasTag(card, "building") {
+		budget += state.My.Steel * 2
+	}
+	if cardHasTag(card, "space") {
+		budget += state.My.Titanium * 3
+	}
+	gap := card.Cost - budget
+	if gap < 0 {
+		return 0
+	}
+	return gap
+}
+
+func targetGenerationsLeft(state *StateSnapshot) int {
+	if state == nil {
+		return 10
+	}
+	return maxInt(0, targetFinishGeneration(playerCount(state))-state.Generation)
 }
 
 func handBloatPenalty(card CardEval, state *StateSnapshot) int {
@@ -4003,6 +4264,11 @@ func (b *Bot) Post(resp map[string]any) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-TM-Bot-Decision", "1")
+	if b.strategy == StrategyAI && b.ai != nil {
+		setEncodedHeader(req, "X-TM-Bot-AI-Reason", b.ai.lastReason)
+		setEncodedHeader(req, "X-TM-Bot-AI-Reasoning", b.ai.lastReasoning)
+		setEncodedHeader(req, "X-TM-Bot-AI-Note", b.ai.lastNote)
+	}
 	res, err := b.client.Do(req)
 	if err != nil {
 		return err
@@ -4015,3 +4281,11 @@ func (b *Bot) Post(resp map[string]any) error {
 	return nil
 }
 func pretty(v any) string { b, _ := json.Marshal(v); return string(b) }
+
+func setEncodedHeader(req *http.Request, key string, value string) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return
+	}
+	req.Header.Set(key, base64.StdEncoding.EncodeToString([]byte(truncate(value, 900))))
+}
