@@ -147,6 +147,35 @@ func TestActionSummaryShowsAwardEconomics(t *testing.T) {
 		}
 	}
 }
+
+func TestTargetRemainingStepsScalesWithPlayerCount(t *testing.T) {
+	cases := []struct {
+		players    int
+		generation int
+		want       int
+	}{
+		{players: 2, generation: 12, want: 0},
+		{players: 3, generation: 10, want: 0},
+		{players: 4, generation: 9, want: 0},
+		{players: 5, generation: 8, want: 0},
+		{players: 5, generation: 5, want: 18},
+	}
+	for _, tc := range cases {
+		if got := targetRemainingStepsForPlayers(tc.generation, tc.players); got != tc.want {
+			t.Fatalf("targetRemainingStepsForPlayers(gen=%d, players=%d) = %d, want %d", tc.generation, tc.players, got, tc.want)
+		}
+	}
+}
+
+func TestTerraformingPressureScalesWithPlayerCount(t *testing.T) {
+	twoPlayer := pressureTestState(2, 7, 18)
+	fivePlayer := pressureTestState(5, 7, 18)
+
+	if terraformingPressure(fivePlayer) <= terraformingPressure(twoPlayer) {
+		t.Fatalf("5-player pressure = %d, 2-player pressure = %d; want higher pressure with more players", terraformingPressure(fivePlayer), terraformingPressure(twoPlayer))
+	}
+}
+
 func TestChoosePriorityUsesStrategicScoreAcrossPriorityBuckets(t *testing.T) {
 	state := &StateSnapshot{
 		Generation:          9,
@@ -615,6 +644,22 @@ func cityTestState(spaces map[string]*BoardSpace) *StateSnapshot {
 			Cities: 1,
 		},
 		Board: BoardAnalysis{Spaces: spaces},
+	}
+	return state
+}
+
+func pressureTestState(players int, generation int, remainingSteps int) *StateSnapshot {
+	state := &StateSnapshot{
+		Generation:          generation,
+		RemainingGlobalStep: remainingSteps,
+		My:                  PlayerSnapshot{Color: "red"},
+	}
+	for i := 0; i < players; i++ {
+		color := "red"
+		if i > 0 {
+			color = string(rune('a' + i))
+		}
+		state.Players = append(state.Players, PlayerSnapshot{Color: color})
 	}
 	return state
 }

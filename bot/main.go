@@ -1233,7 +1233,7 @@ func gameStage(s *StateSnapshot) string {
 
 func terraformingPaceLabel(s *StateSnapshot) string {
 	pressure := terraformingPressure(s)
-	target := targetRemainingSteps(s.Generation)
+	target := targetRemainingSteps(s)
 	switch {
 	case s.RemainingGlobalStep == 0:
 		return "complete"
@@ -1252,7 +1252,7 @@ func terraformingPressure(s *StateSnapshot) int {
 	if s == nil || s.RemainingGlobalStep <= 0 {
 		return 0
 	}
-	target := targetRemainingSteps(s.Generation)
+	target := targetRemainingSteps(s)
 	pressure := 0
 	if s.Generation >= 5 && s.RemainingGlobalStep > target {
 		pressure += (s.RemainingGlobalStep - target) * 10
@@ -1272,11 +1272,48 @@ func terraformingPressure(s *StateSnapshot) int {
 	return pressure
 }
 
-func targetRemainingSteps(generation int) int {
+func targetRemainingSteps(s *StateSnapshot) int {
+	if s == nil {
+		return targetRemainingStepsForPlayers(1, 2)
+	}
+	return targetRemainingStepsForPlayers(s.Generation, playerCount(s))
+}
+
+func targetRemainingStepsForPlayers(generation int, players int) int {
 	if generation <= 1 {
 		return 42
 	}
-	return maxInt(0, 42-(generation-1)*4)
+	targetGeneration := targetFinishGeneration(players)
+	stepsPerGeneration := float64(42) / float64(maxInt(1, targetGeneration-1))
+	remaining := 42 - int(float64(generation-1)*stepsPerGeneration+0.999999)
+	return maxInt(0, remaining)
+}
+
+func targetFinishGeneration(players int) int {
+	switch {
+	case players >= 5:
+		return 8
+	case players == 4:
+		return 9
+	case players == 3:
+		return 10
+	default:
+		return 12
+	}
+}
+
+func playerCount(s *StateSnapshot) int {
+	if s == nil {
+		return 2
+	}
+	count := len(s.Players)
+	if count == 0 && s.My.Color != "" {
+		count = 1
+	}
+	if count < 2 {
+		return 2
+	}
+	return count
 }
 
 func playerLine(p PlayerSnapshot) string {
