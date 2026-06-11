@@ -339,13 +339,21 @@ func (b *Bot) FetchState() *StateSnapshot {
 			}
 		}
 	}
-	state.Summary = fmt.Sprintf("stage=%s pace=%s gen=%d phase=%s globals(temp/oxy/oceans)=%d/%d/%d remainingSteps=%d me=%s players=%s hand=%v drafted=%v dealtCorp=%v dealtPrelude=%v dealtProject=%v milestones=%s awards=%s played=%s board=%s",
-		gameStage(state), terraformingPaceLabel(state), state.Generation, state.Phase, state.Temperature, state.Oxygen, state.Oceans, state.RemainingGlobalStep,
-		playerLine(state.My), strings.Join(playerLines(state.Players), " | "),
-		cardModelsSummary(d["cardsInHand"], 14), cardModelsSummary(d["draftedCards"], 10),
-		cardModelsSummary(d["dealtCorporationCards"], 4), cardModelsSummary(d["dealtPreludeCards"], 6),
-		cardModelsSummary(d["dealtProjectCards"], 12), milestonesSummary(state.Milestones), awardsSummary(state.Awards),
-		tableauSummary(d, color), state.Board.Summary())
+	state.Summary = strings.Join([]string{
+		fmt.Sprintf("stage=%s pace=%s gen=%d phase=%s", gameStage(state), terraformingPaceLabel(state), state.Generation, state.Phase),
+		fmt.Sprintf("globals(temp/oxy/oceans)=%d/%d/%d remainingSteps=%d", state.Temperature, state.Oxygen, state.Oceans, state.RemainingGlobalStep),
+		"me=" + playerLine(state.My),
+		"players=" + strings.Join(playerLines(state.Players), " | "),
+		fmt.Sprintf("HAND_ALREADY_OWNED_AND_PLAYABLE=%v", cardModelsSummary(d["cardsInHand"], 14)),
+		fmt.Sprintf("DRAFTED_NOT_YET_BOUGHT=%v", cardModelsSummary(d["draftedCards"], 10)),
+		fmt.Sprintf("SETUP_CORP_CHOICES_ONLY=%v", cardModelsSummary(d["dealtCorporationCards"], 4)),
+		fmt.Sprintf("SETUP_PRELUDE_CHOICES_ONLY=%v", cardModelsSummary(d["dealtPreludeCards"], 6)),
+		fmt.Sprintf("SETUP_PROJECT_CHOICES_ONLY=%v", cardModelsSummary(d["dealtProjectCards"], 12)),
+		"milestones=" + milestonesSummary(state.Milestones),
+		"awards=" + awardsSummary(state.Awards),
+		"PLAYED_TABLEAU_ALREADY_IN_PLAY=" + tableauSummary(d, color),
+		"board=" + state.Board.Summary(),
+	}, "\n")
 	return state
 }
 
@@ -690,13 +698,13 @@ func chooseSellPatentIndexesPriority(group InitialCardGroup, state *StateSnapsho
 func cardSelectionKeepThreshold(kind string, state *StateSnapshot) int {
 	stage := "mid"
 	handPressure := handSizePressure(state)
-	paceStrictness := cardPaceStrictness(state)
+	paceStrictness := cardSelectionPaceStrictness(state)
 	if state != nil {
 		stage = gameStage(state)
 	}
 	switch kind {
 	case "project":
-		extra := handPressure*9 + paceStrictness*6
+		extra := handPressure*9 + paceStrictness*4
 		if isInitialProjectSelection(state) {
 			extra += 28 + paceStrictness*6
 		}
@@ -704,7 +712,7 @@ func cardSelectionKeepThreshold(kind string, state *StateSnapshot) int {
 			return 42 + extra
 		}
 		if stage == "late" {
-			return 58 + extra + 12 + paceStrictness*4
+			return maxInt(45, 70+extra-lateCashUseRelief(state))
 		}
 		return 48 + extra
 	case "prelude", "corporation", "ceo":
@@ -719,9 +727,15 @@ func projectCardBuyTax(group InitialCardGroup, state *StateSnapshot) int {
 	if isInitialProjectSelection(state) && group.Max > 4 {
 		tax += 10
 	}
-	tax += cardPaceStrictness(state) * 3
+	tax += cardSelectionPaceStrictness(state) * 3
 	if isInitialProjectSelection(state) {
-		tax += cardPaceStrictness(state) * 3
+		tax += cardSelectionPaceStrictness(state) * 3
+	}
+	if state != nil && gameStage(state) == "late" {
+		tax -= minInt(18, lateCashUseRelief(state)/4)
+		if tax < 0 {
+			tax = 0
+		}
 	}
 	return tax
 }
@@ -766,6 +780,44 @@ func cardPaceStrictness(state *StateSnapshot) int {
 		strictness = maxInt(0, players-2) * 2
 	}
 	return strictness
+}
+
+func cardSelectionPaceStrictness(state *StateSnapshot) int {
+	strictness := cardPaceStrictness(state)
+	if state != nil && gameStage(state) == "late" {
+		return minInt(strictness, 6)
+	}
+	return minInt(strictness, 8)
+}
+
+func engineTimingStrictness(state *StateSnapshot) int {
+	return minInt(cardPaceStrictness(state), 6)
+}
+
+func lateCashUseRelief(state *StateSnapshot) int {
+	if state == nil || gameStage(state) != "late" {
+		return 0
+	}
+	relief := 0
+	if state.My.MC >= 40 {
+		relief += 15
+	}
+	if state.My.MC >= 80 {
+		relief += 15
+	}
+	if state.My.MC >= 150 {
+		relief += 20
+	}
+	if state.My.CardsInHand <= 2 {
+		relief += 15
+	}
+	if state.My.CardsInHand == 0 {
+		relief += 10
+	}
+	if state.RemainingGlobalStep > 0 {
+		relief += 10
+	}
+	return minInt(relief, 70)
 }
 
 func handSizePressure(state *StateSnapshot) int {
@@ -816,10 +868,15 @@ func initialGroupKind(group InitialCardGroup) string {
 func choosePriority(actions []BotAction, rng *rand.Rand, state *StateSnapshot) BotAction {
 	best := -1 << 30
 	bestScore := -1 << 30
+	usefulCashOrConversionAvailable := usefulStandardProjectAvailable(actions, state) || usefulConversionAvailable(actions, state)
 	short := make([]BotAction, 0, len(actions))
 	for _, a := range actions {
 		s := strategicScore(a, state)
 		c := deterministicActionScore(a, state)
+		if usefulCashOrConversionAvailable && isPassAction(a) {
+			c -= 3000
+			s -= 3000
+		}
 		if c > best || (c == best && s > bestScore) {
 			best, short = c, []BotAction{a}
 			bestScore = s
@@ -837,14 +894,68 @@ func deterministicActionScore(a BotAction, state *StateSnapshot) int {
 	if strings.Contains(text, "sell patents") {
 		p = 70
 	}
-	if strings.Contains(text, "pass") {
-		return s
+	if isPassAction(a) {
+		p = 30
 	}
 	if (p >= 800 && !strings.Contains(text, "sell patents")) || s <= -5000 {
 		return -100000 + s - p
 	}
 	// Keep coarse priority as a bias, but let strategic heuristics override it.
 	return s - p*8
+}
+
+func usefulStandardProjectAvailable(actions []BotAction, state *StateSnapshot) bool {
+	for _, a := range actions {
+		if !isUsefulStandardProjectAction(a) {
+			continue
+		}
+		if strategicScore(a, state) > -500 {
+			return true
+		}
+	}
+	return false
+}
+
+func usefulConversionAvailable(actions []BotAction, state *StateSnapshot) bool {
+	for _, a := range actions {
+		text := normalizeText(pretty(a.Response) + " " + strings.Join(a.Titles, " "))
+		if !isConvertHeatAction(text) && !isConvertPlantsAction(text) {
+			continue
+		}
+		if strategicScore(a, state) > -500 {
+			return true
+		}
+	}
+	return false
+}
+
+func isPassAction(a BotAction) bool {
+	text := normalizeText(pretty(a.Response) + " " + strings.Join(a.Titles, " "))
+	return strings.Contains(text, "pass")
+}
+
+func isUsefulStandardProjectAction(a BotAction) bool {
+	text := normalizeText(pretty(a.Response) + " " + strings.Join(a.Titles, " "))
+	if !strings.Contains(text, `"type":"projectcard"`) {
+		return false
+	}
+	card := strings.ToLower(findString(a.Response, "card"))
+	switch card {
+	case "city", "city:sp", "greenery", "greenery:sp", "aquifer", "aquifer:sp", "asteroid:sp":
+		return true
+	default:
+		return false
+	}
+}
+
+func isConvertHeatAction(text string) bool {
+	return (strings.Contains(text, "convert") && strings.Contains(text, "heat") && containsAny(text, "temperature", "temp")) ||
+		strings.Contains(text, "convert heat")
+}
+
+func isConvertPlantsAction(text string) bool {
+	return (strings.Contains(text, "convert") && strings.Contains(text, "plant") && strings.Contains(text, "greenery")) ||
+		strings.Contains(text, "convert plants")
 }
 
 func (ai *AIChooser) Choose(ctx context.Context, state *StateSnapshot, actions []BotAction) (BotAction, error) {
@@ -1192,13 +1303,17 @@ func parseStructuredOutputMode(mode string) (StructuredOutputMode, error) {
 func strategyPrompt(state string, cardInfo string, options string) string {
 	return "Game: Terraforming Mars. Maximize final VP, not action count.\n" +
 		"Abbreviations: VP = victory points/final score; TR = Terraform Rating, worth VP and income; MC = megacredits, the main money resource.\n" +
+		"Card zones: HAND_ALREADY_OWNED_AND_PLAYABLE are cards you already bought and may play if legal. PLAYED_TABLEAU_ALREADY_IN_PLAY are already played and cannot be bought or played again. DRAFTED_NOT_YET_BOUGHT are drafted but not necessarily owned. SETUP_* choices only matter during setup. During research/buy prompts, only the numbered Cards/options in the current prompt are buyable; do not talk about buying hand, played, or old setup cards.\n" +
+		"Legal choice rule: choose only from the numbered Options. State/card-zone lists are context, not extra options.\n" +
 		"Decision doctrine:\n" +
 		"- Opening/research: choose a coherent corporation/prelude/hand. Buy fewer, better project cards; prefer early economy, production, discounts, card draw, efficient terraforming, and cards matching your corp/tags. Avoid distant requirements, pure VP cards, and expensive speculative engines unless they are premium.\n" +
 		"- Early/mid game: build income first, then convert the engine into TR and board presence. Strong reusable blue actions should usually be used every generation. Claim a milestone as soon as it is legal and affordable if opponents can race it.\n" +
 		"- Milestones: claiming costs 8 MC and immediately secures 5 VP; only a few milestones can be claimed, so claimable or contested milestones are urgent and should not be delayed for ordinary engine actions.\n" +
 		"- Terraforming is tempo: TR is both score and income, and global steps denied to opponents matter. In 2-player games, drifting toward generation 18+ usually means both players under-terraformed; if remainingSteps is high after generation 7-8, treat terraforming as urgent.\n" +
 		"- When pace is pressured, prefer heat/plant conversions, Asteroid/Aquifer/Greenery standard projects, and cards that immediately raise temperature/oxygen/oceans over more draw, discounts, or production that will not pay back before the game ends.\n" +
-		"- Late game: production and card draw lose value. Prefer immediate VP/TR, greeneries, cities beside greeneries, funded awards you are winning, and actions that finish global tracks on your terms.\n" +
+		"- Maxed global tracks: if an option says oceanTrackMaxed, temperatureMaxed, or oxygenMaxed, do not count that maxed track's TR/income. Avoid ocean/temperature cards whose main value is a maxed track; greenery can still be useful for tile VP/city scoring even when oxygen is maxed.\n" +
+		"- Late game: production and card draw lose value. Prefer immediate VP/TR, greeneries, cities beside greeneries, funded awards you are winning, and actions that finish global tracks on your terms. Do not pass with large MC while affordable standard projects or playable VP/TR cards can convert cash into score.\n" +
+		"- Final generation / remainingSteps=0: score actions by immediate final VP only: card VP, special VP, city adjacency, greenery placement, fundable awards you are rank 1 in, claimable milestones, and resource denial that prevents opponent greenery. Production, draw, discounts, and maxed-track terraforming are nearly worthless unless the action also gives immediate VP.\n" +
 		"- Awards: funding costs 8/14/20 MC as the 1st/2nd/3rd funded award, and the funded award scores at game end for the players who rank best (usually 5 VP for 1st, 2 VP for 2nd). Funding does not guarantee you score it; usually do not fund awards before at least one milestone has been claimed. Fund only when rank 1 is secure, the game is late, or delaying would clearly lose the award.\n" +
 		"- Standard projects are tempo tools, not failures. Use Asteroid, Aquifer, and Greenery to convert cash into TR/VP when global tracks lag, to secure milestones/bonuses, or to finish the game. Successful temperature, ocean, and oxygen steps each give +1 TR, which is +1 VP and +1 MC income; Asteroid raises temperature, Aquifer places an ocean, and Greenery usually raises oxygen. Avoid only low-impact Power Plant unless it unlocks a high-value card.\n" +
 		"- Placement: greenery next to your cities and away from opponent cities; cities score 1 VP for each adjacent greenery at game end, including opponent greeneries, so place cities beside existing greeneries and empty spaces you can later green. Oceans give bonuses and ocean adjacency MC. Do not feed opponent city scoring if you have a good alternative.\n" +
@@ -1279,6 +1394,7 @@ func (ai *AIChooser) chooseInitialCardsOnce(ctx context.Context, state *StateSna
 	prompt := "Game: Terraforming Mars initial setup. Pick cards by index, not by name. " +
 		"Choose exactly the required number for each group. For project cards, buy fewer better cards; usually 4-7 cards unless Beginner Corporation or unusually strong synergy. " +
 		"Card lines include type, tags, VP, reusable action text, effects, requirements, and play text when available. Prefer economy, production, discounts, card draw, efficient terraforming, and corporation/prelude/project synergy. Avoid distant requirements, weak pure VP, and expensive speculation; the engine must convert into terraforming before the game stalls.\n" +
+		"State card-zone labels are context only; choose only from the numbered group lines below.\n" +
 		"State: " + state.Summary + ai.noteContext() + "\nGroups:\n" + strings.Join(lines, "\n") +
 		"\nReturn JSON only with selections as one array per group in the same order: {\"selections\":[[0],[1,3],[0,2,4,5,7,8]],\"reason\":\"brief reason\",\"note\":\"next-iteration memory\"}. Put anything the next iteration should know about decisions, plans, threats, timing, or strategy in note; use an empty string if nothing matters."
 	ai.debugf("AI initial cards prompt variables:\nState: %s%s\nGroups:\n%s", state.Summary, ai.noteContext(), strings.Join(lines, "\n"))
@@ -1322,7 +1438,7 @@ func (ai *AIChooser) chooseCardIndexesOnce(ctx context.Context, state *StateSnap
 		lines = append(lines, fmt.Sprintf("%d: %s", cardIdx, cardChoiceDetail(card)))
 	}
 	prompt := "Game: Terraforming Mars card selection. Pick cards by index, not by name. " +
-		"Choose between min and max cards for this prompt. Card lines include type, tags, VP, reusable action text, effects, requirements, and play text when available. For buying/researching project cards, buy fewer better cards; prefer cards that fit current economy, timing, tags, milestones, and awards. If pace is pressured, immediate terraforming and conversion support beat long engine pieces.\n" +
+		"Choose between min and max cards for this prompt. The numbered Cards below are the only selectable cards for this buy/keep/discard prompt; HAND_ALREADY_OWNED_AND_PLAYABLE and PLAYED_TABLEAU_ALREADY_IN_PLAY in State are context only. Card lines include type, tags, VP, reusable action text, effects, requirements, and play text when available. For buying/researching project cards, buy fewer better cards; prefer cards that fit current economy, timing, tags, milestones, and awards. If pace is pressured, immediate terraforming and conversion support beat long engine pieces.\n" +
 		"State: " + state.Summary + ai.noteContext() + "\nCards:\n" + strings.Join(lines, "\n") +
 		"\nReturn JSON only: {\"selected\":[0,2],\"reason\":\"brief reason\",\"note\":\"next-iteration memory\"}. Put anything the next iteration should know about decisions, plans, threats, timing, or strategy in note; use an empty string if nothing matters."
 	ai.debugf("AI card selection prompt variables:\nState: %s%s\nCards:\n%s", state.Summary, ai.noteContext(), strings.Join(lines, "\n"))
@@ -1434,6 +1550,12 @@ func remainingOceanSteps(s *StateSnapshot) int {
 }
 
 func gameStage(s *StateSnapshot) string {
+	if s == nil {
+		return "mid"
+	}
+	if finalGeneration(s) {
+		return "final"
+	}
 	if s.Generation <= 3 && s.RemainingGlobalStep > 22 {
 		return "early"
 	}
@@ -1441,6 +1563,10 @@ func gameStage(s *StateSnapshot) string {
 		return "late"
 	}
 	return "mid"
+}
+
+func finalGeneration(s *StateSnapshot) bool {
+	return s != nil && s.RemainingGlobalStep <= 0
 }
 
 func terraformingPaceLabel(s *StateSnapshot) string {
@@ -2180,7 +2306,7 @@ func cardInfoSection(actions []BotAction) string {
 	if len(lines) == 0 {
 		return ""
 	}
-	return "\nCards:\n" + strings.Join(lines, "\n")
+	return "\nReferenced option card details (not extra choices):\n" + strings.Join(lines, "\n")
 }
 
 func cardInfoLine(title string) string {
@@ -2249,11 +2375,12 @@ func actionSummary(a BotAction, state *StateSnapshot) string {
 		cityHint = bestCitySiteSummary(state)
 	}
 	rulesHint := milestoneAwardHint(a, state)
+	globalHint := globalTrackHint(a, state)
 	if card != "" {
-		return strings.TrimSpace(t + " card=" + card + paymentSummary(a.Response) + " " + spaceHint + " " + cityHint + " " + rulesHint)
+		return strings.TrimSpace(t + " card=" + card + paymentSummary(a.Response) + " " + spaceHint + " " + cityHint + " " + rulesHint + " " + globalHint)
 	}
 	if len(cards) > 0 {
-		return strings.TrimSpace(t + " cards=" + strings.Join(cards, ",") + " " + spaceHint + " " + cityHint + " " + rulesHint)
+		return strings.TrimSpace(t + " cards=" + strings.Join(cards, ",") + " " + spaceHint + " " + cityHint + " " + rulesHint + " " + globalHint)
 	}
 	if spaceHint != "" {
 		t = strings.TrimSpace(t + " " + spaceHint)
@@ -2261,7 +2388,28 @@ func actionSummary(a BotAction, state *StateSnapshot) string {
 	if rulesHint != "" {
 		t = strings.TrimSpace(t + " " + rulesHint)
 	}
+	if globalHint != "" {
+		t = strings.TrimSpace(t + " " + globalHint)
+	}
 	return strings.TrimSpace(t + " " + truncate(pretty(stripZeroValues(a.Response)), 160))
+}
+
+func globalTrackHint(a BotAction, state *StateSnapshot) string {
+	if state == nil {
+		return ""
+	}
+	text := normalizeText(pretty(a.Response) + " " + strings.Join(a.Titles, " "))
+	parts := []string{}
+	if state.Oceans >= maxOceans && containsAny(text, "ocean tile", "place an ocean", "add ocean", "aquifer") {
+		parts = append(parts, "WARNING:oceanTrackMaxed=9/9; ocean placement/TR from ocean is unavailable, avoid unless other VP/resources justify it")
+	}
+	if state.Temperature >= maxTemperature && containsAny(text, "raise temperature", "increase temperature", "temperature 1 step", "temperature 2 steps", "asteroid") {
+		parts = append(parts, "WARNING:temperatureMaxed=8C; temperature TR is unavailable, avoid if that is the main value")
+	}
+	if state.Oxygen >= maxOxygen && containsAny(text, "raise oxygen", "increase oxygen", "oxygen 1 step", "place a greenery", "greenery tile") {
+		parts = append(parts, "NOTE:oxygenMaxed=14%; greenery can still score/place tile but gives no oxygen TR")
+	}
+	return strings.Join(parts, " ")
 }
 
 func milestoneAwardHint(a BotAction, state *StateSnapshot) string {
@@ -2436,16 +2584,26 @@ func strategicScore(a BotAction, state *StateSnapshot) int {
 		}
 		return score
 	}
-	if strings.Contains(text, "convert heat") {
+	if isConvertHeatAction(text) {
 		if state != nil && state.Temperature >= maxTemperature {
-			return -500
+			return -6000
 		}
-		return 760 + terraformingPressure(state) + milestoneProgressScore("raise temperature 1 step raise your tr 1 step", CardEval{Name: "Convert Heat"}, state, true)
+		score := 900 + terraformingPressure(state)
+		if state != nil && state.My.Heat >= 16 {
+			score += 45
+		}
+		return score + milestoneProgressScore("raise temperature 1 step raise your tr 1 step", CardEval{Name: "Convert Heat"}, state, true)
 	}
-	if strings.Contains(text, "convert plants") {
-		score := 820 + terraformingPressure(state)
+	if isConvertPlantsAction(text) {
+		score := 940 + terraformingPressure(state)
 		if state != nil && state.Oxygen >= maxOxygen {
 			score -= 120
+		}
+		if strings.Contains(text, `"type":"space"`) {
+			score += placementScore(a, state)
+		}
+		if state != nil && state.My.Cities > 0 {
+			score += 40
 		}
 		score += milestoneProgressScore("place a greenery tile raise oxygen 1 step", CardEval{Name: "Convert Plants"}, state, true)
 		return score
@@ -2470,10 +2628,16 @@ func milestoneActionScore(text string, state *StateSnapshot) int {
 	if state == nil {
 		return score
 	}
+	if finalGeneration(state) {
+		score += 220
+	}
 	for _, m := range state.Milestones {
 		if strings.Contains(text, normalizeText(m.Name)) {
 			if m.Claimable {
 				score += 250
+				if finalGeneration(state) {
+					score += 260
+				}
 			}
 			if m.BestOther >= 0 && m.Mine >= 0 && m.BestOther >= m.Mine-1 {
 				score += 80
@@ -2488,7 +2652,8 @@ func awardActionScore(text string, state *StateSnapshot) int {
 	if state == nil {
 		return 220
 	}
-	if claimableMilestoneExists(state) && gameStage(state) != "late" {
+	stage := gameStage(state)
+	if claimableMilestoneExists(state) && stage != "late" && stage != "final" {
 		return 40
 	}
 	funded := 0
@@ -2505,15 +2670,16 @@ func awardActionScore(text string, state *StateSnapshot) int {
 		if !strings.Contains(text, normalizeText(a.Name)) {
 			continue
 		}
-		stage := gameStage(state)
 		margin := a.Mine - a.BestOther
 		score := 180 - costPenalty[funded]
 		if a.Rank > 1 {
-			score = -420 - costPenalty[funded]*2
-			if stage == "late" && a.Rank == 2 && a.Best-a.Mine <= 1 {
-				score += 140
+			return -9000
+		}
+		if finalGeneration(state) && a.Rank == 1 {
+			if margin >= 1 {
+				return 1120 + margin*70 - costPenalty[funded]
 			}
-			return score
+			return 930 - costPenalty[funded]
 		}
 		if a.Rank == 1 && margin >= 1 {
 			score = 560 + margin*25 - costPenalty[funded]
@@ -2529,7 +2695,7 @@ func awardActionScore(text string, state *StateSnapshot) int {
 			}
 		}
 		if noMilestonesClaimed(state) && state.Generation < targetFinishGeneration(playerCount(state))-3 {
-			score -= 260 + cardPaceStrictness(state)*12
+			score -= 900 + cardPaceStrictness(state)*12
 			if a.Rank == 1 && margin >= 5 {
 				score += 120
 			}
@@ -2571,20 +2737,17 @@ func noMilestonesClaimed(state *StateSnapshot) bool {
 
 func passActionScore(state *StateSnapshot) int {
 	if state == nil {
-		return -260
+		return -700
 	}
-	score := -260
-	if terraformingPressure(state) == 0 {
-		score += 60
-	}
+	score := -700
 	if targetGenerationsLeft(state) <= 1 {
 		score += 40
 	}
 	if state.My.CardsInHand == 0 {
-		score += 35
+		score += 25
 	}
 	if state.My.MC < reserveMC(state) {
-		score += 35
+		score += 45
 	}
 	return score
 }
@@ -2808,27 +2971,27 @@ func cardSelectionScore(a BotAction, state *StateSnapshot, details map[string]Ca
 	}
 	if initial {
 		if !beginnerCorp {
-			score -= projectCount * (14 + cardPaceStrictness(state)*2)
+			score -= projectCount * (14 + cardSelectionPaceStrictness(state)*2)
 			if projectCount < 4 {
 				score -= (4 - projectCount) * 35
 			}
 			maxOpening := openingProjectTarget(state) + 1
 			if projectCount > maxOpening {
-				score -= (projectCount - maxOpening) * (65 + cardPaceStrictness(state)*10)
+				score -= (projectCount - maxOpening) * (65 + cardSelectionPaceStrictness(state)*10)
 			}
-			score -= weakProjects * (30 + cardPaceStrictness(state)*6)
+			score -= weakProjects * (30 + cardSelectionPaceStrictness(state)*6)
 		} else {
 			score += projectCount * 8
 		}
 	} else {
-		score -= projectCount * (5 + handSizePressure(state)*3 + cardPaceStrictness(state))
-		score -= weakProjects * (12 + handSizePressure(state)*8 + cardPaceStrictness(state)*4)
+		score -= projectCount * (5 + handSizePressure(state)*3 + cardSelectionPaceStrictness(state))
+		score -= weakProjects * (12 + handSizePressure(state)*8 + cardSelectionPaceStrictness(state)*4)
 	}
 	return score
 }
 
 func weakCardThreshold(state *StateSnapshot) int {
-	return 35 + handSizePressure(state)*7 + cardPaceStrictness(state)*3
+	return 35 + handSizePressure(state)*7 + cardSelectionPaceStrictness(state)*3
 }
 
 func cardKeepValue(card CardEval, state *StateSnapshot) int {
@@ -2854,13 +3017,22 @@ func cardKeepValue(card CardEval, state *StateSnapshot) int {
 			score += 35 + pressure/2
 		}
 		if hasEngineText(text) && !hasTerraformingText(text) {
-			score -= pressure / 3
+			enginePenalty := pressure / 3
+			if card.VP > 0 || card.SpecialVP {
+				enginePenalty /= 2
+			}
+			score -= enginePenalty
 			if card.Cost >= 20 {
-				score -= pressure / 5
+				costPenalty := pressure / 5
+				if card.VP > 0 || card.SpecialVP {
+					costPenalty /= 2
+				}
+				score -= costPenalty
 			}
 		}
 	}
 	score -= engineTimingPenalty(text, card, state)
+	score += lateCashCardBonus(card, text, state)
 	if card.Action {
 		if stage == "late" {
 			score += 12
@@ -2925,7 +3097,7 @@ func engineTimingPenalty(text string, card CardEval, state *StateSnapshot) int {
 		return 0
 	}
 	left := targetGenerationsLeft(state)
-	strictness := cardPaceStrictness(state)
+	strictness := engineTimingStrictness(state)
 	penalty := 0
 	if state.Generation >= 4 {
 		penalty += strictness * 8
@@ -2942,7 +3114,36 @@ func engineTimingPenalty(text string, card CardEval, state *StateSnapshot) int {
 	if card.Cost >= 18 {
 		penalty += strictness * 5
 	}
+	if card.VP > 0 || card.SpecialVP {
+		penalty /= 3
+	}
+	if penalty > 140 {
+		penalty = 140
+	}
 	return penalty
+}
+
+func lateCashCardBonus(card CardEval, text string, state *StateSnapshot) int {
+	if state == nil || gameStage(state) != "late" || state.My.MC < 40 {
+		return 0
+	}
+	bonus := 0
+	if card.VP > 0 {
+		bonus += card.VP * 35
+	}
+	if card.SpecialVP {
+		bonus += 45
+	}
+	if hasTerraformingText(text) {
+		bonus += 45
+	}
+	if (card.VP > 0 || card.SpecialVP || hasTerraformingText(text)) && card.Cost <= state.My.MC/3 {
+		bonus += 25
+	}
+	if state.My.CardsInHand <= 2 && (card.VP > 0 || card.SpecialVP || hasTerraformingText(text)) {
+		bonus += 20
+	}
+	return bonus
 }
 
 func realisticPlayabilityPenalty(card CardEval, text string, state *StateSnapshot) int {
@@ -3025,6 +3226,9 @@ func cardPlayValue(card CardEval, state *StateSnapshot) int {
 	}
 	stage := gameStage(state)
 	text := normalizeText(card.Name + " " + card.Type + " " + strings.Join(card.Tags, " ") + " " + card.Desc)
+	if finalGeneration(state) {
+		return finalCardPlayValue(card, text, state)
+	}
 	if pressure := terraformingPressure(state); pressure > 0 {
 		if hasTerraformingText(text) {
 			value += 70 + pressure
@@ -3046,6 +3250,43 @@ func cardPlayValue(card CardEval, state *StateSnapshot) int {
 		value += 85
 	}
 	value += milestoneProgressScore(text, card, state, true)
+	return value
+}
+
+func finalCardPlayValue(card CardEval, text string, state *StateSnapshot) int {
+	value := 0
+	if card.VP > 0 {
+		value += card.VP * 120
+	}
+	if card.VP < 0 {
+		value += card.VP * 120
+	}
+	if card.SpecialVP {
+		value += 90
+	}
+	if containsAny(text, "place a greenery", "greenery tile") {
+		value += 130
+		if state != nil && state.My.Cities > 0 {
+			value += 65
+		}
+	}
+	if strings.Contains(text, "city tile") {
+		value += cityProjectPlacementScore(state)
+	}
+	if containsAny(text, "remove", "opponent", "any player") && containsAny(text, "plants", "plant") && exposedOpponentPlants(state) {
+		value += 130
+	}
+	if containsAny(text, "raise your tr", "terraforming rating") && !containsAny(text, "temperature", "oxygen", "ocean") {
+		value += 90
+	}
+	if containsAny(text, "production", "draw", "discount", "cards cost") && card.VP <= 0 && !card.SpecialVP &&
+		!containsAny(text, "city tile", "greenery tile", "place a greenery", "remove") {
+		value -= 220
+	}
+	if containsAny(text, "raise temperature", "increase temperature", "place an ocean", "ocean tile", "raise oxygen", "increase oxygen") &&
+		!containsAny(text, "greenery tile", "place a greenery") {
+		value -= 120
+	}
 	return value
 }
 
@@ -3366,6 +3607,12 @@ func standardProjectScore(card string, state *StateSnapshot) int {
 				score += site.CurrentVP * 25
 			}
 		}
+		if stage == "final" {
+			score += 160
+			if hasSite {
+				score += site.CurrentVP * 45
+			}
+		}
 		if state != nil && state.RemainingGlobalStep > 0 {
 			if !hasSite || (site.CurrentVP < 2 && stage != "late") {
 				score -= pressure / 3
@@ -3390,13 +3637,19 @@ func standardProjectScore(card string, state *StateSnapshot) int {
 		if stage == "late" {
 			score += 45
 		}
+		if stage == "final" {
+			score += 150
+			if state != nil && state.My.Cities > 0 {
+				score += 80
+			}
+		}
 		score += milestoneProgressScore("place a greenery tile raise oxygen 1 step", synthetic, state, true)
 		return score
 	case "aquifer", "aquifer:sp":
 		score := 135
 		synthetic := CardEval{Name: "Aquifer", Desc: "Place an ocean tile."}
 		if state != nil && oceanLeft <= 0 {
-			return -500
+			return -6000
 		}
 		if oceanLeft > 0 {
 			score += globalStepTempoScore("ocean", state) + oceanLeft*12
@@ -3410,7 +3663,7 @@ func standardProjectScore(card string, state *StateSnapshot) int {
 		score := 135
 		synthetic := CardEval{Name: "Asteroid", Desc: "Raise temperature 1 step."}
 		if state != nil && tempLeft <= 0 {
-			return -500
+			return -6000
 		}
 		if tempLeft > 0 {
 			score += globalStepTempoScore("temperature", state) + tempLeft*8
@@ -3424,6 +3677,9 @@ func standardProjectScore(card string, state *StateSnapshot) int {
 		score += milestoneProgressScore("raise temperature 1 step raise your tr 1 step", synthetic, state, true)
 		return score
 	case "power plant:sp":
+		if stage == "final" {
+			return -6000
+		}
 		score := 15
 		if state != nil && state.My.EnergyProd <= 0 && stage != "late" {
 			score += 20
@@ -4429,6 +4685,9 @@ func priority(a BotAction) int {
 	text := strings.ToLower(pretty(a.Response) + " " + strings.Join(a.Titles, " "))
 	if strings.Contains(text, "sell patents") {
 		return 900
+	}
+	if isConvertHeatAction(text) || isConvertPlantsAction(text) {
+		return 24
 	}
 	if strings.Contains(text, `"type":"initialcards"`) {
 		return 5

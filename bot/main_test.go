@@ -348,6 +348,9 @@ func TestAwardScoreRejectsAwardWhenNotLeading(t *testing.T) {
 	}
 	pass := BotAction{Response: map[string]any{"type": "pass"}, Titles: []string{"Pass"}}
 
+	if score := awardActionScore("fund award miner", state); score > -5000 {
+		t.Fatalf("award score = %d, want hard block when not leading", score)
+	}
 	chosen := choosePriority([]BotAction{award, pass}, testRand(), state)
 	if !strings.Contains(strings.ToLower(strings.Join(chosen.Titles, " ")), "pass") {
 		t.Fatalf("choosePriority picked %q, want not to fund award while not leading", actionSummary(chosen, state))
@@ -373,6 +376,60 @@ func TestAwardScoreFundsSecureLateLead(t *testing.T) {
 	chosen := choosePriority([]BotAction{award, pass}, testRand(), state)
 	if !strings.Contains(strings.ToLower(strings.Join(chosen.Titles, " ")), "award") {
 		t.Fatalf("choosePriority picked %q, want secure late award funded", actionSummary(chosen, state))
+	}
+}
+
+func TestFinalGenerationAwardBeatsProductionCard(t *testing.T) {
+	state := pressureTestState(5, 8, 0)
+	state.My.MC = 40
+	state.Awards = []AwardState{{
+		Name:      "Banker",
+		Mine:      10,
+		Best:      10,
+		BestOther: 7,
+		Rank:      1,
+	}}
+	award := BotAction{
+		Response: map[string]any{"type": "fundAward", "award": "Banker"},
+		Titles:   []string{"Fund award Banker"},
+	}
+	production := BotAction{
+		Response: map[string]any{"type": "projectCard", "card": "Sponsors", "payment": map[string]any{"megacredits": 6}},
+		Titles:   []string{"Take your next action", "card Sponsors: type=automated cost=6 desc=Increase your MC production 2 steps."},
+	}
+
+	chosen := choosePriority([]BotAction{production, award}, testRand(), state)
+	if !strings.Contains(strings.ToLower(strings.Join(chosen.Titles, " ")), "award") {
+		t.Fatalf("choosePriority picked %q, want final rank-1 award over production", actionSummary(chosen, state))
+	}
+}
+
+func TestFinalGenerationPowerPlantIsNotUseful(t *testing.T) {
+	state := pressureTestState(5, 8, 0)
+	state.My.MC = 40
+	power := BotAction{
+		Response: map[string]any{"type": "projectCard", "card": "Power Plant:SP", "payment": map[string]any{"megacredits": 11}},
+		Titles:   []string{"Take your next action", "Standard projects", "card Power Plant:SP"},
+	}
+	pass := BotAction{Response: map[string]any{"type": "pass"}, Titles: []string{"Pass"}}
+
+	chosen := choosePriority([]BotAction{power, pass}, testRand(), state)
+	if !strings.Contains(strings.ToLower(strings.Join(chosen.Titles, " ")), "pass") {
+		t.Fatalf("choosePriority picked %q, want pass over final production standard project", actionSummary(chosen, state))
+	}
+}
+
+func TestStrategyPromptDistinguishesCardZones(t *testing.T) {
+	prompt := strategyPrompt("HAND_ALREADY_OWNED_AND_PLAYABLE=[A] PLAYED_TABLEAU_ALREADY_IN_PLAY=[B]", "", "0: pass")
+	for _, want := range []string{
+		"HAND_ALREADY_OWNED_AND_PLAYABLE are cards you already bought",
+		"PLAYED_TABLEAU_ALREADY_IN_PLAY are already played",
+		"only the numbered Cards/options in the current prompt are buyable",
+		"State/card-zone lists are context, not extra options",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
 	}
 }
 
@@ -601,6 +658,35 @@ func TestLateResearchBuysFewerEngineCardsInFasterGames(t *testing.T) {
 	}
 	if containsInt(fiveSelected, 0) || containsInt(fiveSelected, 1) {
 		t.Fatalf("5p selected %v, want late draw/network engine cards skipped", fiveSelected)
+	}
+}
+
+func TestVeryLateCashRichResearchStillBuysUsefulCards(t *testing.T) {
+	group := InitialCardGroup{
+		Title: "Select card(s) to buy",
+		Min:   0,
+		Max:   4,
+		Cards: []InitialCard{
+			{Name: "Io Mining Industries", Cost: 41, Detail: "Io Mining Industries: type=automated cost=41 tags=jovian,space vp=2 desc=Increase your titanium production 2 steps."},
+			{Name: "Soletta", Cost: 35, Detail: "Soletta: type=automated cost=35 tags=space desc=Increase your heat production 7 steps."},
+			{Name: "Adaptation Technology", Cost: 12, Detail: "Adaptation Technology: type=active cost=12 tags=science vp=1 desc=Your global requirements are plus or minus 2 steps, your choice in each case."},
+			{Name: "Carbonate Processing", Cost: 6, Detail: "Carbonate Processing: type=automated cost=6 tags=building,power desc=Decrease your energy production 1 step. Increase your heat production 3 steps."},
+		},
+	}
+	state := pressureTestState(5, 16, 14)
+	state.My.MC = 220
+	state.My.CardsInHand = 1
+	state.My.EnergyProd = 0
+
+	selected := chooseCardIndexesPriority(group, state)
+	if len(selected) == 0 {
+		t.Fatalf("selected no cards, want cash-rich late bot to buy useful VP cards")
+	}
+	if !containsInt(selected, 0) && !containsInt(selected, 2) {
+		t.Fatalf("selected %v, want Io Mining or Adaptation Technology bought", selected)
+	}
+	if containsInt(selected, 1) {
+		t.Fatalf("selected %v, want pure late heat production skipped", selected)
 	}
 }
 
@@ -837,21 +923,111 @@ func TestPlayerTargetAvoidsSelfForProductionAttack(t *testing.T) {
 	}
 }
 
-func TestPassBeatsLateProductionOnlyAction(t *testing.T) {
-	state := pressureTestState(5, 7, 2)
-	state.My.MC = 10
+func TestActionSummaryWarnsWhenOceanTrackMaxed(t *testing.T) {
+	state := pressureTestState(5, 9, 4)
+	state.Oceans = maxOceans
 	action := BotAction{
-		Response: map[string]any{"type": "option"},
+		Response: map[string]any{"type": "projectCard", "card": "Subterranean Reservoir"},
 		Titles: []string{
-			"Perform an action from a played card",
-			"card Industrial Center: type=active cost=4 action=yes desc=Action: spend 7 MC to increase your steel production 1 step.",
+			"Take your next action",
+			"card Subterranean Reservoir: type=automated cost=11 desc=Place 1 ocean tile.",
 		},
+	}
+
+	summary := actionSummary(action, state)
+	if !strings.Contains(summary, "oceanTrackMaxed=9/9") {
+		t.Fatalf("actionSummary = %q, want maxed ocean warning", summary)
+	}
+}
+
+func TestPassDoesNotBeatSpendableLateActionWhenCashRich(t *testing.T) {
+	state := pressureTestState(5, 7, 2)
+	state.My.MC = 80
+	action := BotAction{
+		Response: map[string]any{"type": "projectCard", "card": "Asteroid:SP", "payment": map[string]any{"megacredits": 14}},
+		Titles:   []string{"Take your next action", "Standard projects", "card Asteroid:SP"},
 	}
 	pass := BotAction{Response: map[string]any{"type": "pass"}, Titles: []string{"Pass"}}
 
 	chosen := choosePriority([]BotAction{action, pass}, testRand(), state)
+	if strings.Contains(strings.ToLower(strings.Join(chosen.Titles, " ")), "pass") {
+		t.Fatalf("choosePriority picked %q, want spendable late action over pass", actionSummary(chosen, state))
+	}
+}
+
+func TestPassDoesNotBeatAvailableStandardProjectLate(t *testing.T) {
+	state := pressureTestState(5, 16, 14)
+	state.My.MC = 220
+	state.My.CardsInHand = 0
+	city := BotAction{
+		Response: map[string]any{"type": "projectCard", "card": "City", "payment": map[string]any{"megacredits": 25}},
+		Titles:   []string{"Take your next action", "Standard projects", "card City:SP"},
+	}
+	pass := BotAction{Response: map[string]any{"type": "pass"}, Titles: []string{"Pass"}}
+
+	chosen := choosePriority([]BotAction{pass, city}, testRand(), state)
+	if strings.Contains(strings.ToLower(strings.Join(chosen.Titles, " ")), "pass") {
+		t.Fatalf("choosePriority picked %q, want available standard project over pass", actionSummary(chosen, state))
+	}
+}
+
+func TestConvertHeatBeatsPass(t *testing.T) {
+	state := pressureTestState(5, 9, 12)
+	state.My.Heat = 19
+	convert := BotAction{
+		Response: map[string]any{"type": "option"},
+		Titles:   []string{"Take your next action", "Convert 8 heat into temperature"},
+	}
+	pass := BotAction{Response: map[string]any{"type": "pass"}, Titles: []string{"Pass"}}
+
+	chosen := choosePriority([]BotAction{pass, convert}, testRand(), state)
+	if strings.Contains(strings.ToLower(strings.Join(chosen.Titles, " ")), "pass") {
+		t.Fatalf("choosePriority picked %q, want convert heat over pass", actionSummary(chosen, state))
+	}
+}
+
+func TestConvertHeatDoesNotBlockPassAtMaxTemperature(t *testing.T) {
+	state := pressureTestState(5, 8, 12)
+	state.Temperature = maxTemperature
+	state.My.Heat = 19
+	convert := BotAction{
+		Response: map[string]any{"type": "option"},
+		Titles:   []string{"Take your next action", "Convert 8 heat into temperature"},
+	}
+	pass := BotAction{Response: map[string]any{"type": "pass"}, Titles: []string{"Pass"}}
+
+	chosen := choosePriority([]BotAction{pass, convert}, testRand(), state)
 	if !strings.Contains(strings.ToLower(strings.Join(chosen.Titles, " ")), "pass") {
-		t.Fatalf("choosePriority picked %q, want pass over late production-only action", actionSummary(chosen, state))
+		t.Fatalf("choosePriority picked %q, want pass over heat conversion at max temperature", actionSummary(chosen, state))
+	}
+	if usefulConversionAvailable([]BotAction{convert}, state) {
+		t.Fatalf("heat conversion at max temperature must not count as useful")
+	}
+}
+
+func TestConvertPlantsSpaceBeatsPass(t *testing.T) {
+	state := cityTestState(map[string]*BoardSpace{
+		"greenery": {
+			ID:               "greenery",
+			SpaceType:        "land",
+			AdjacentMyCities: 1,
+			AdjacentOceans:   1,
+		},
+	})
+	state.Generation = 9
+	state.RemainingGlobalStep = 12
+	state.My.Color = "red"
+	state.My.Plants = 10
+	state.My.Cities = 1
+	convert := BotAction{
+		Response: map[string]any{"type": "space", "spaceId": "greenery"},
+		Titles:   []string{"Convert 8 plants into greenery"},
+	}
+	pass := BotAction{Response: map[string]any{"type": "pass"}, Titles: []string{"Pass"}}
+
+	chosen := choosePriority([]BotAction{pass, convert}, testRand(), state)
+	if strings.Contains(strings.ToLower(strings.Join(chosen.Titles, " ")), "pass") {
+		t.Fatalf("choosePriority picked %q, want convert plants over pass", actionSummary(chosen, state))
 	}
 }
 
